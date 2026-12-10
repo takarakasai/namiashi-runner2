@@ -5,6 +5,8 @@
 //!                     [--keys] [--vx 0.1] [--vy 0] [--wz 0] [--wz-max 0.2]
 //!                     [--duration 20] [--hold]
 //! namiashi-run policy --sim ...   MuJoCo（--features sim、policy_sim.rs）
+//! namiashi-run policy --contract nrl --model model_1499.onnx ...
+//!                                  namiashi_rl の方策（src/nrl.rs、MODEL.nrl.json が隣に要る）
 //! ```
 //!
 //! **位置目標だけ**を 50 Hz で送る。MG4005E の内蔵位置ループが学習側の
@@ -54,7 +56,7 @@ pub(crate) struct Args {
     /// 参照歩容の契約世代（--contract v12|v15|v16|v24。**既定 v24 = デプロイ標準
     /// = v24_long_s103/policy_5500**、2026-09-25 に v16 から切り替え）。ONNX はどの世代も 47 入力で自動判別
     /// できない — チェックポイントに合わせること（間違えると歩く。悪く。
-    /// エラーは出ない）。
+    /// エラーは出ない）。`nrl` は namiashi_rl の方策（入力数と付属の MODEL.nrl.json で照合する）。
     pub contract: Contract,
     pub robot: String,
     pub sim: bool,
@@ -87,7 +89,7 @@ pub(crate) struct Args {
 
 fn usage() -> String {
     "usage: namiashi-run policy --model policy.onnx [--robot robots/namiashi.toml] [--sim]\n\
-     \x20  [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--duration S] [--hold]\n\
+     \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--duration S] [--hold]\n\
      \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
      \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4]"
         .into()
@@ -140,7 +142,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                     "v15" => Contract::V15,
                     "v16" => Contract::V16,
                     "v24" => Contract::V24,
-                    other => return Err(format!("--contract は v12 / v15 / v16 / v24 です（{other:?}）")),
+                    "nrl" => Contract::Nrl,
+                    other => return Err(format!("--contract は v12 / v15 / v16 / v24 / nrl です（{other:?}）")),
                 }
             }
             "--vx-max" => out.vx_max = Some(num(&mut it, "--vx-max")?),
@@ -175,6 +178,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         out.wz_max = match out.contract {
             Contract::V12 => DEFAULT_WZ_MAX_V12,
             Contract::V15 | Contract::V16 | Contract::V24 => DEFAULT_WZ_MAX_V15,
+            // 学習の範囲（付属の MODEL.nrl.json、T15〜 は ±1.0）にクランプされる
+            Contract::Nrl => f64::INFINITY,
         };
     }
     Ok(out)
@@ -226,11 +231,18 @@ impl Recorder {
 /// 指令のクランプ: 学習包絡 ∩ 運用上限。
 pub(crate) type CmdClamp = Arc<dyn Fn([f64; 3]) -> [f64; 3] + Send + Sync>;
 
-pub(crate) fn cmd_clamp(a: &Args) -> CmdClamp {
+pub(crate) fn cmd_clamp(a: &Args, ctl: &Controller) -> CmdClamp {
     let wz_max = a.wz_max.abs();
     let vx_max = a.vx_max;
+    let nrl = match ctl {
+        Controller::Nrl(n) => Some(n.c.clone()),
+        Controller::Ref(_) => None,
+    };
     Arc::new(move |c: [f64; 3]| {
-        let mut c = clamp_cmd(c);
+        let mut c = match &nrl {
+            Some(n) => n.clamp_cmd(c),
+            None => clamp_cmd(c),
+        };
         if let Some(m) = vx_max {
             c[0] = c[0].clamp(-m.abs(), m.abs());
         }
@@ -339,6 +351,62 @@ pub(crate) enum Contract {
     /// v24（後退の 3 段設計 + sg 1.25/0.78）。実機比較の第 2 候補 =
     /// v24_long_s103/exported/policy_5500.onnx（go2_rl doc §15）。
     V24,
+    /// namiashi_rl（Isaac Lab）の方策。45 × 履歴 + 歩容のリズム信号（src/nrl.rs）。
+    Nrl,
+}
+
+/// 契約ごとのコントローラ。入出力の関節はどちらも Isaac 型順。
+pub(crate) enum Controller {
+    Ref(NamiashiRefController),
+    Nrl(crate::nrl::NrlController),
+}
+
+impl Controller {
+    pub(crate) fn default_pose_isaac(&self) -> [f64; 12] {
+        match self {
+            Controller::Ref(c) => c.default_pose_isaac(),
+            Controller::Nrl(c) => c.default_pose_isaac(),
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        match self {
+            Controller::Ref(c) => c.reset(),
+            Controller::Nrl(c) => c.reset(),
+        }
+    }
+
+    pub(crate) fn hold(&self) -> [f64; 12] {
+        match self {
+            Controller::Ref(c) => c.hold(),
+            Controller::Nrl(c) => c.hold(),
+        }
+    }
+
+    pub(crate) fn gait_time_s(&self) -> f64 {
+        match self {
+            Controller::Ref(c) => c.gait_time_s(),
+            Controller::Nrl(c) => c.gait_time_s(),
+        }
+    }
+
+    /// 状態表示の追記（nrl: ランプ後の指令と歩容の位相）。
+    pub(crate) fn status(&self) -> String {
+        match self {
+            Controller::Ref(_) => String::new(),
+            Controller::Nrl(c) => {
+                let r = c.ramped_cmd();
+                format!("ramp=({:+.2},{:+.2},{:+.2}) φ={:.2} ", r[0], r[1], r[2], c.phase())
+            }
+        }
+    }
+
+    pub(crate) fn tick(&mut self, inp: &NamiashiObsInput, cmd: [f64; 3]) -> Result<[f64; 12], String> {
+        match self {
+            Controller::Ref(c) => c.tick(inp, cmd),
+            Controller::Nrl(c) => c.tick(inp, cmd),
+        }
+    }
 }
 
 impl Contract {
@@ -348,20 +416,37 @@ impl Contract {
             Contract::V15 => "v15",
             Contract::V16 => "v16",
             Contract::V24 => "v24",
+            Contract::Nrl => "nrl",
         }
     }
 }
 
-pub(crate) fn load_controller(a: &Args) -> Result<NamiashiRefController, String> {
+pub(crate) fn load_controller(a: &Args) -> Result<Controller, String> {
     use misa_policy_runner::namiashi::RefGaitCfg;
+    if a.contract == Contract::Nrl {
+        let ctl = crate::nrl::NrlController::load(&a.model)?;
+        let c = &ctl.c;
+        eprintln!(
+            "policy: {} を読み込みました — namiashi_rl 契約（{} 入力 = 45 × {}{}、位置目標のみ、学習 {}、\
+             学習域 vx {:.2}..{:.2} / |vy| ≤ {:.2} / |wz| ≤ {:.2}）",
+            a.model,
+            c.n_in,
+            c.n_hist,
+            if c.clock.is_some() { " + リズム信号 2" } else { "" },
+            c.run,
+            c.cmd_range.vx[0], c.cmd_range.vx[1], c.cmd_range.vy[1], c.cmd_range.wz[1].min(a.wz_max)
+        );
+        return Ok(Controller::Nrl(ctl));
+    }
     let policy = OnnxPolicy::load(&a.model, misa_policy_runner::namiashi::N_OBS)?;
     let gait = match a.contract {
         Contract::V12 => RefGaitCfg::v12(),
         Contract::V15 => RefGaitCfg::v15(),
         Contract::V16 => RefGaitCfg::v16(),
         Contract::V24 => RefGaitCfg::v24(),
+        Contract::Nrl => unreachable!("nrl は上で返した"),
     };
-    let ctl = NamiashiRefController::new(policy, gait)?;
+    let ctl = Controller::Ref(NamiashiRefController::new(policy, gait)?);
     eprintln!(
         "policy: {} を読み込みました — namiashi {} 契約（47 入力、位置目標のみ、学習域 vx {:.2}..{:.2} / |vy| ≤ {:.2} / |wz| ≤ {:.2}）",
         a.model,
@@ -442,7 +527,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     }
 
     // ── B: 方策ループ ──
-    let clamp = cmd_clamp(&a);
+    let clamp = cmd_clamp(&a, &ctl);
     let cmd_shared = Arc::new(Mutex::new(clamp(a.cmd0)));
     let quit = Arc::new(AtomicBool::new(false));
     let kb = if a.keyboard {
@@ -541,11 +626,12 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         if status.elapsed().as_secs_f64() > 0.5 {
             let imu = obs.imu.unwrap_or_default();
             eprint!(
-                "\rpolicy: t={:6.1}s cmd=({:+.2},{:+.2},{:+.2}) rpy=({:+.2},{:+.2}) gyro_z={:+.2} {}   ",
+                "\rpolicy: t={:6.1}s cmd=({:+.2},{:+.2},{:+.2}) {}rpy=({:+.2},{:+.2}) gyro_z={:+.2} {}   ",
                 ctl.gait_time_s(),
                 cmd_now[0],
                 cmd_now[1],
                 cmd_now[2],
+                ctl.status(),
                 imu.rpy_rad[0],
                 imu.rpy_rad[1],
                 imu.gyro_rad_s[2],

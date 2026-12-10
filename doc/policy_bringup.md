@@ -100,3 +100,36 @@ rad/s。静止中は補正しない。
 **実機では IMU ヨーのドリフトが 1:1 で曲率になる**: 事前に静止 5 分の yaw を
 ログし（`--hold --record yaw.csv`）、0.2 m/s で |横| ≤ 0.3 m/15 s を狙うなら
 ドリフト ≲ 6°/min が目安。
+
+## 6. namiashi_rl の方策（`--contract nrl`、2026-12-10〜）
+
+Isaac Lab で学習した namiashi_rl（~/work/dp/namiashi_rl、T11〜 は歩容のリズム信号つき）の方策を同じ
+`policy` で回す。参照歩容は無く、方策が関節目標を直接出す（q_des = 既定 + 0.25·a、位置目標のみ）。
+実装は `src/nrl.rs`。
+
+```sh
+# 学習側で ONNX の隣に MODEL.nrl.json（観測の形・リズム信号の式・既定姿勢・指令の範囲）を書く
+cd ~/work/dp/namiashi_rl
+~/work/keel/keel_rl_sys/.venv/bin/python tools/export_deploy.py RUN/model_1499.onnx
+# MODEL.onnx と MODEL.nrl.json を同じ場所に置いて
+cargo run --release -- policy --contract nrl --model MODEL.onnx --hold
+cargo run --release -- policy --contract nrl --model MODEL.onnx --keys --vx-max 0.15 --wz-max 0.3 --duration 15
+```
+
+- 観測（227 = 45 × 履歴 5 + 2）: 指令（学習と同じ 0.5 m/s²・0.7 rad/s² でランプした後）/ ジャイロ / 重力射影 /
+  関節角 − 既定 / 関節速度 / 前回の行動、古い順に 5 フレーム、最後に (sin 2πφ, cos 2πφ)。
+- リズム信号の位相 φ は開始時 0。指令の速さ s = |v_xy| + 0.15|wz| が 0.05 を超えるときだけ進む（止まると止まる）。
+  歩調は 0.1 m/s で 3 Hz、0.3〜0.4 m/s で 2 Hz、0.75 m/s で 3 Hz（式と値は MODEL.nrl.json、T14〜 は f_low 3.5）。
+- 指令の範囲は MODEL.nrl.json（T15〜 は vx ±0.75、vy ±0.3、wz ±1.0）でクランプ。`--vx-max` / `--wz-max` でさらに絞れる。
+- 状態表示に `ramp=(…) φ=…` が出る（ランプ後の指令と位相）。立ち止まると φ が止まる。
+- `cargo test nrl` が、namiashi_rl の MuJoCo sim2sim（Python）で回した T18 の 230 tick と同じ q_des を出すことを
+  確かめる（`tests/fixtures/nrl/`、ずれ < 1e-4 rad）。
+
+学習側の前提（実機で確かめること）:
+- 内蔵位置ループは Kp 25 / Kd 0.5 相当、遅れ 25 ms、速度上限 8 rad/s、目標の変化 6 rad/s で模擬（DR は Kp・Kd ×0.6〜1.6 程度、
+  遅れ 0〜60 ms）。ベンチで `--record` を取り、q_des → q の遅れと追従を見比べる。
+- 機体は description main 452cc27（3.362 kg、A010 つき）。A010 を外すと 21 g 軽い（評価では差は出なかった）。
+- 学習の評価（MuJoCo、遅れ 25 ms）: 平地の追従 90〜114 %（±0.75 m/s まで）、学習の範囲の階段・箱・斜面 39/40、
+  競技リングのルート 10/10。
+- **`policy --sim` は MuJoCo 3.8.0 の共有ライブラリが要り、この変更ではまだ回していない**（モデルも
+  models/namiashi のサブモジュールが取れないので `--misa sim/tests/fixtures/namiashi/namiashi_meas.misa` を渡す）。

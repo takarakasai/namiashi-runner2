@@ -2009,7 +2009,7 @@ dependencies = [
 [[package]]
 name = "legged-estimation"
 version = "0.1.0"
-source = "git+https://github.com/takarakasai/quadruped-gait.git#d3fdff2844923f4108947d468f40323fff0b8d85"
+source = "git+https://github.com/takarakasai/quadruped-gait.git#b7cfed154c6b04f8cd8bf0d6f583eb26036ffdbb"
 dependencies = [
  "nalgebra",
  "quadruped-gait",
@@ -2292,6 +2292,7 @@ dependencies = [
 [[package]]
 name = "misa-core"
 version = "0.1.0"
+source = "git+https://github.com/takarakasai/misa-runner.git#0b85939b5250767ddac16b6e466f96174cad8605"
 dependencies = [
  "serde",
 ]
@@ -2299,6 +2300,7 @@ dependencies = [
 [[package]]
 name = "misa-hal"
 version = "0.1.0"
+source = "git+https://github.com/takarakasai/misa-runner.git#0b85939b5250767ddac16b6e466f96174cad8605"
 dependencies = [
  "libc",
  "lkmotor-driver",
@@ -2316,6 +2318,7 @@ dependencies = [
 [[package]]
 name = "misa-plant-mujoco"
 version = "0.1.0"
+source = "git+https://github.com/takarakasai/misa-runner.git#0b85939b5250767ddac16b6e466f96174cad8605"
 dependencies = [
  "articara",
  "log",
@@ -2327,6 +2330,7 @@ dependencies = [
 [[package]]
 name = "misa-policy-runner"
 version = "0.10.0"
+source = "git+https://github.com/takarakasai/misa-policy-runner.git#be20ed676b283bbb277ce4d2be1e28e59cc86e66"
 dependencies = [
  "nalgebra",
  "tract-onnx",
@@ -2335,6 +2339,7 @@ dependencies = [
 [[package]]
 name = "misa-runner"
 version = "0.1.0"
+source = "git+https://github.com/takarakasai/misa-runner.git#0b85939b5250767ddac16b6e466f96174cad8605"
 dependencies = [
  "env_logger",
  "legged-estimation",
@@ -2356,8 +2361,9 @@ dependencies = [
 [[package]]
 name = "misa-wbc"
 version = "0.1.0"
-source = "git+https://github.com/takarakasai/misa-wbc.git#92e42a59af30edca053ce9b61c7a74c40568753b"
+source = "git+https://github.com/takarakasai/misa-wbc.git#b76eba5ba2761506a27de35ad0cee1b2b0c44afe"
 dependencies = [
+ "cc",
  "clarabel",
  "nalgebra",
 ]
@@ -2365,7 +2371,7 @@ dependencies = [
 [[package]]
 name = "misarta"
 version = "0.1.0"
-source = "git+https://github.com/takarakasai/misarta.git#5f677580c460cb1b83203fd71ce31e6c83f39478"
+source = "git+https://github.com/takarakasai/misarta.git#b0aeb128cbe415219ed1667dfc9b4f0389103efc"
 dependencies = [
  "clarabel",
  "nalgebra",
@@ -2456,7 +2462,10 @@ dependencies = [
  "misa-plant-mujoco",
  "misa-policy-runner",
  "misa-runner",
+ "serde",
+ "serde_json",
  "toml",
+ "tract-onnx",
 ]
 
 [[package]]
@@ -3127,7 +3136,7 @@ dependencies = [
 [[package]]
 name = "quadruped-gait"
 version = "0.1.0"
-source = "git+https://github.com/takarakasai/quadruped-gait.git#d3fdff2844923f4108947d468f40323fff0b8d85"
+source = "git+https://github.com/takarakasai/quadruped-gait.git#b7cfed154c6b04f8cd8bf0d6f583eb26036ffdbb"
 dependencies = [
  "clarabel",
  "log",

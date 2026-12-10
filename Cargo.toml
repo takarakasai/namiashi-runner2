@@ -42,6 +42,12 @@ misa-runner = { git = "https://github.com/takarakasai/misa-runner.git" }
 misa-policy-runner = { git = "https://github.com/takarakasai/misa-policy-runner.git" }
 # `policy` の WASD テレオペ（go2-runner と同じ）。
 crossterm = "0.27"
+# `--contract nrl`（namiashi_rl の方策、src/nrl.rs）: 付属の MODEL.nrl.json を読み、
+# 1 次元入力の ONNX を直接回す（misa-policy-runner の OnnxPolicy は [1, n] 入力の前提）。
+# tract は misa-policy-runner と同じ 0.21 系に解決される。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tract-onnx = "0.21"
 log = "0.4"
 env_logger = "0.11"
 

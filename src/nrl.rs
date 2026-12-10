@@ -1,0 +1,340 @@
+//! `--contract nrl` — namiashi_rl（Isaac Lab、~/work/dp/namiashi_rl）の方策を回す。
+//!
+//! v12〜v24（misa-policy-runner `namiashi`、参照歩容 + 残差、47 入力）とは別の契約。
+//! 学習側の `tools/export_deploy.py` が ONNX の隣に書く `MODEL.nrl.json` を読み、
+//! 観測をその通りに組み立てる（ONNX の入力数とも照合する）。
+//!
+//! - 1 フレーム 45 値: 指令 3（ランプ後）/ ジャイロ 3（胴体系）/ 重力方向 3 /
+//!   関節角 − 既定 12 / 関節速度 12 / 前回の生の行動 12。関節は**方策の並び**
+//!   （脚 FL, FR, RL, RR ごとに calf, hip, thigh）。
+//! - 履歴 `n_hist` フレーム（古い順）。最初の tick は全部の枠を最初のフレームで埋める。
+//! - 歩容のリズム信号（`clock` があるとき、T11〜）: 位相 φ は開始時 0。2 tick 目からは
+//!   ランプ後の指令の速さ s = |v_xy| + yaw_to_speed·|wz| が min_speed を超えるときだけ
+//!   φ += f·dt（f は学習と同じ式）。観測の最後に (sin 2πφ, cos 2πφ)。
+//! - 行動 12: q_des = 既定 + action_scale · a（位置目標だけ。内蔵位置ループが学習の
+//!   Kp 25 / Kd 0.5 の実体）。
+//! - 指令は学習と同じ加速度（既定 0.5 m/s²・0.5 m/s²・0.7 rad/s²）でランプする。
+//!
+//! 入出力の関節は、ホスト側（policy.rs）に合わせて **Isaac 型順**（hip×4, thigh×4, calf×4）。
+
+use serde::Deserialize;
+use tract_onnx::prelude::*;
+
+use misa_policy_runner::namiashi::NamiashiObsInput;
+
+pub(crate) const FRAME: usize = 45;
+pub(crate) const N_ACT: usize = 12;
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct ClockCfg {
+    pub f_low: f64,
+    pub f_min: f64,
+    pub s_mid: f64,
+    pub stride_max: f64,
+    pub yaw_to_speed: f64,
+    pub min_speed: f64,
+}
+
+impl ClockCfg {
+    /// (歩調 f [Hz], 指令の速さ s)。
+    pub(crate) fn freq(&self, cmd: [f64; 3]) -> (f64, f64) {
+        let s = cmd[0].hypot(cmd[1]) + self.yaw_to_speed * cmd[2].abs();
+        let f = (self.f_low - (self.f_low - self.f_min) * s / self.s_mid)
+            .max(self.f_min)
+            .max(s / self.stride_max);
+        (f, s)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct CmdRange {
+    pub vx: [f64; 2],
+    pub vy: [f64; 2],
+    pub wz: [f64; 2],
+}
+
+/// `MODEL.nrl.json`（namiashi_rl `tools/export_deploy.py`）。
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct NrlContract {
+    pub contract: String,
+    pub run: String,
+    pub n_in: usize,
+    pub frame: usize,
+    pub n_hist: usize,
+    pub clock: Option<ClockCfg>,
+    pub joint_order: Vec<String>,
+    /// 方策の並びの添字 i → Isaac 型順の添字。
+    pub policy_to_isaac: Vec<usize>,
+    /// 既定姿勢（方策の並び）。
+    pub default_q: Vec<f64>,
+    pub action_scale: f64,
+    pub dt: f64,
+    pub cmd_range: CmdRange,
+    pub cmd_ramp: [f64; 3],
+}
+
+impl NrlContract {
+    pub(crate) fn load(path: &str) -> Result<Self, String> {
+        let s = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let c: Self = serde_json::from_str(&s).map_err(|e| format!("{path}: {e}"))?;
+        c.validate()?;
+        Ok(c)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.contract != "namiashi_rl" {
+            return Err(format!("契約が namiashi_rl ではありません（{:?}）", self.contract));
+        }
+        if self.frame != FRAME {
+            return Err(format!("1 フレームは {FRAME} 値のはず（{}）", self.frame));
+        }
+        let want = self.frame * self.n_hist + if self.clock.is_some() { 2 } else { 0 };
+        if want != self.n_in {
+            return Err(format!("入力数が合いません: {} × {} + 信号 = {want} ≠ {}", self.frame, self.n_hist, self.n_in));
+        }
+        if self.policy_to_isaac.len() != N_ACT || self.default_q.len() != N_ACT || self.joint_order.len() != N_ACT {
+            return Err("関節は 12 のはず".into());
+        }
+        let mut seen = [false; N_ACT];
+        for &k in &self.policy_to_isaac {
+            if k >= N_ACT || seen[k] {
+                return Err(format!("policy_to_isaac が並べ替えになっていません: {:?}", self.policy_to_isaac));
+            }
+            seen[k] = true;
+        }
+        if (self.dt - 0.02).abs() > 1e-9 {
+            return Err(format!("制御周期は 0.02 s のはず（{}）", self.dt));
+        }
+        Ok(())
+    }
+
+    /// `foo.onnx` → `foo.nrl.json`。
+    pub(crate) fn sidecar_of(model: &str) -> String {
+        match model.strip_suffix(".onnx") {
+            Some(stem) => format!("{stem}.nrl.json"),
+            None => format!("{model}.nrl.json"),
+        }
+    }
+
+    /// 既定姿勢（Isaac 型順）。
+    pub(crate) fn default_isaac(&self) -> [f64; 12] {
+        let mut q = [0.0; 12];
+        for (i, &k) in self.policy_to_isaac.iter().enumerate() {
+            q[k] = self.default_q[i];
+        }
+        q
+    }
+
+    /// 学習の指令範囲にクランプ。
+    pub(crate) fn clamp_cmd(&self, c: [f64; 3]) -> [f64; 3] {
+        let r = &self.cmd_range;
+        [c[0].clamp(r.vx[0], r.vx[1]), c[1].clamp(r.vy[0], r.vy[1]), c[2].clamp(r.wz[0], r.wz[1])]
+    }
+}
+
+type Plan = SimplePlan<TypedFact, Box<dyn TypedOp>, Graph<TypedFact, Box<dyn TypedOp>>>;
+
+/// 入力 `obs[n_in]`（1 次元）→ 出力 `actions[12]` の ONNX。
+pub(crate) struct NrlPolicy {
+    plan: Plan,
+    n_in: usize,
+}
+
+impl NrlPolicy {
+    pub(crate) fn load(path: &str, n_in: usize) -> Result<Self, String> {
+        let plan = tract_onnx::onnx()
+            .model_for_path(path)
+            .map_err(|e| format!("load onnx {path}: {e}"))?
+            .with_input_fact(0, f32::fact([n_in]).into())
+            .map_err(|e| format!("入力の形（{n_in} 入力の方策か？）: {e}"))?
+            .into_optimized()
+            .map_err(|e| format!("optimize: {e}"))?
+            .into_runnable()
+            .map_err(|e| format!("runnable: {e}"))?;
+        Ok(Self { plan, n_in })
+    }
+
+    pub(crate) fn infer(&self, obs: &[f32]) -> Result<[f64; N_ACT], String> {
+        if obs.len() != self.n_in {
+            return Err(format!("obs length {} != {}", obs.len(), self.n_in));
+        }
+        let input: Tensor = tract_ndarray::Array1::<f32>::from_vec(obs.to_vec()).into();
+        let out = self.plan.run(tvec!(input.into())).map_err(|e| format!("inference: {e}"))?;
+        let view = out[0].to_array_view::<f32>().map_err(|e| format!("output view: {e}"))?;
+        if view.len() != N_ACT {
+            return Err(format!("expected {N_ACT} outputs, got {}", view.len()));
+        }
+        let mut a = [0.0f64; N_ACT];
+        for (i, v) in view.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(format!("non-finite action[{i}]"));
+            }
+            a[i] = *v as f64;
+        }
+        Ok(a)
+    }
+}
+
+/// 観測の組み立て + 推論 + デコード。50 Hz で [`Self::tick`] を呼ぶ。
+pub(crate) struct NrlController {
+    pub(crate) c: NrlContract,
+    policy: NrlPolicy,
+    /// ランプ後の指令（観測とリズム信号が使う）。
+    cmd: [f64; 3],
+    phi: f64,
+    hist: Vec<[f32; FRAME]>,
+    last_action: [f64; N_ACT],
+    held: [f64; 12],
+    t: f64,
+}
+
+impl NrlController {
+    pub(crate) fn load(model: &str) -> Result<Self, String> {
+        let side = NrlContract::sidecar_of(model);
+        let c = NrlContract::load(&side)?;
+        let policy = NrlPolicy::load(model, c.n_in)?;
+        let held = c.default_isaac();
+        Ok(Self { c, policy, cmd: [0.0; 3], phi: 0.0, hist: Vec::new(), last_action: [0.0; N_ACT], held, t: 0.0 })
+    }
+
+    pub(crate) fn default_pose_isaac(&self) -> [f64; 12] {
+        self.c.default_isaac()
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.cmd = [0.0; 3];
+        self.phi = 0.0;
+        self.hist.clear();
+        self.last_action = [0.0; N_ACT];
+        self.held = self.c.default_isaac();
+        self.t = 0.0;
+    }
+
+    pub(crate) fn hold(&self) -> [f64; 12] {
+        self.held
+    }
+
+    pub(crate) fn gait_time_s(&self) -> f64 {
+        self.t
+    }
+
+    pub(crate) fn phase(&self) -> f64 {
+        self.phi
+    }
+
+    pub(crate) fn ramped_cmd(&self) -> [f64; 3] {
+        self.cmd
+    }
+
+    /// 1 tick。`cmd_target` は学習の範囲にクランプしてからランプする。返り値は q_des（Isaac 型順）。
+    pub(crate) fn tick(&mut self, inp: &NamiashiObsInput, cmd_target: [f64; 3]) -> Result<[f64; 12], String> {
+        let target = self.c.clamp_cmd(cmd_target);
+        for k in 0..3 {
+            let lim = self.c.cmd_ramp[k] * self.c.dt;
+            self.cmd[k] += (target[k] - self.cmd[k]).clamp(-lim, lim);
+        }
+        let mut f = [0.0f32; FRAME];
+        for k in 0..3 {
+            f[k] = self.cmd[k] as f32;
+            f[3 + k] = inp.gyro_rad_s[k] as f32;
+            f[6 + k] = inp.gravity_b[k] as f32;
+        }
+        for (i, &k) in self.c.policy_to_isaac.iter().enumerate() {
+            f[9 + i] = (inp.joint_q_isaac[k] - self.c.default_q[i]) as f32;
+            f[21 + i] = inp.joint_dq_isaac[k] as f32;
+            f[33 + i] = self.last_action[i] as f32;
+        }
+        let first = self.hist.is_empty();
+        if first {
+            self.hist = vec![f; self.c.n_hist];
+        } else {
+            self.hist.remove(0);
+            self.hist.push(f);
+        }
+        let mut obs: Vec<f32> = Vec::with_capacity(self.c.n_in);
+        for h in &self.hist {
+            obs.extend_from_slice(h);
+        }
+        if let Some(clk) = &self.c.clock {
+            let (fc, s) = clk.freq(self.cmd);
+            if first {
+                self.phi = 0.0;
+            } else if s > clk.min_speed {
+                self.phi = (self.phi + fc * self.c.dt).rem_euclid(1.0);
+            }
+            let ang = 2.0 * std::f64::consts::PI * self.phi;
+            obs.push(ang.sin() as f32);
+            obs.push(ang.cos() as f32);
+        }
+        let a = self.policy.infer(&obs)?;
+        let mut q = [0.0f64; 12];
+        for (i, &k) in self.c.policy_to_isaac.iter().enumerate() {
+            q[k] = self.c.default_q[i] + self.c.action_scale * a[i];
+        }
+        self.last_action = a;
+        self.held = q;
+        self.t += self.c.dt;
+        Ok(q)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/nrl");
+
+    #[derive(Deserialize)]
+    struct Tick {
+        cmd_target: [f64; 3],
+        gyro: [f64; 3],
+        gravity: [f64; 3],
+        q_isaac: [f64; 12],
+        dq_isaac: [f64; 12],
+        q_des_isaac: [f64; 12],
+        phi: Option<f64>,
+    }
+
+    #[derive(Deserialize)]
+    struct Golden {
+        ticks: Vec<Tick>,
+    }
+
+    /// namiashi_rl の MuJoCo sim2sim（Python + onnxruntime）で閉ループに回した T18 の 230 tick に、
+    /// 同じ入力を入れて同じ q_des が出る（観測の並び・履歴・リズム信号・ランプ・デコードの一致）。
+    #[test]
+    fn matches_python_sim2sim_golden() {
+        let model = format!("{DIR}/t18_model_1499.onnx");
+        let mut ctl = NrlController::load(&model).expect("load");
+        assert_eq!(ctl.c.n_in, 227);
+        let g: Golden = serde_json::from_str(&std::fs::read_to_string(format!("{DIR}/t18_golden.json")).unwrap()).unwrap();
+        assert!(g.ticks.len() > 200);
+        let mut worst = 0.0f64;
+        for (n, t) in g.ticks.iter().enumerate() {
+            let inp = NamiashiObsInput { gyro_rad_s: t.gyro, gravity_b: t.gravity, joint_q_isaac: t.q_isaac, joint_dq_isaac: t.dq_isaac };
+            let q = ctl.tick(&inp, t.cmd_target).unwrap();
+            if let Some(p) = t.phi {
+                let d = (ctl.phase() - p).abs();
+                assert!(d.min(1.0 - d) < 1e-9, "tick {n}: phi {} vs {p}", ctl.phase());
+            }
+            for k in 0..12 {
+                worst = worst.max((q[k] - t.q_des_isaac[k]).abs());
+            }
+        }
+        // f32 の推論同士（tract と onnxruntime）の差だけが残る
+        assert!(worst < 1e-4, "最大のずれ {worst:e} rad");
+    }
+
+    #[test]
+    fn clock_freq_follows_training_rule() {
+        let c = ClockCfg { f_low: 3.5, f_min: 2.0, s_mid: 0.3, stride_max: 0.25, yaw_to_speed: 0.15, min_speed: 0.05 };
+        assert!((c.freq([0.1, 0.0, 0.0]).0 - 3.0).abs() < 1e-12);
+        assert!((c.freq([0.3, 0.0, 0.0]).0 - 2.0).abs() < 1e-12);
+        assert!((c.freq([0.75, 0.0, 0.0]).0 - 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn sidecar_name() {
+        assert_eq!(NrlContract::sidecar_of("a/b/model_1499.onnx"), "a/b/model_1499.nrl.json");
+    }
+}

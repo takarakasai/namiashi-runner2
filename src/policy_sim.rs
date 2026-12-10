@@ -64,6 +64,7 @@ fn check_viz_port(endpoint: &str) -> Result<(), String> {
 
 pub(crate) fn run(a: &Args) -> Result<(), String> {
     let mut ctl = load_controller(a)?;
+    let stance = ctl.default_pose_isaac();
     let cfg = AppConfig::load(&a.robot)?;
     let layout = misa_runner::snapshot::axis_layout(&cfg)?;
     let axes = layout.table.clone();
@@ -75,7 +76,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
 
     let mut home: Vec<(String, f64)> = Vec::with_capacity(n);
     for (i, ax) in axes.axes().iter().enumerate() {
-        let q = if i < 12 { DEFAULT_ISAAC[misa_to_isaac(i)] } else { 0.0 };
+        let q = if i < 12 { stance[misa_to_isaac(i)] } else { 0.0 };
         home.push((ax.name.clone(), q));
     }
     let opts = SimOptions {
@@ -160,7 +161,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         plant.exchange(&cmd, &mut obs)?;
     }
 
-    let clamp = cmd_clamp(a);
+    let clamp = cmd_clamp(a, &ctl);
     let cmd_shared = Arc::new(Mutex::new(clamp(a.cmd0)));
     let quit = Arc::new(AtomicBool::new(false));
     let kb = if a.keyboard {

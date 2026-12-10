@@ -23,6 +23,7 @@
 //! 制御の変更は misa-runner へ。この機体に Backend が要るようになったら
 //! （別のバスに替える、など）hayaashi-runner の `KsmBridge` を手本に足す。
 
+mod nrl;
 mod policy;
 #[cfg(feature = "sim")]
 mod policy_sim;
