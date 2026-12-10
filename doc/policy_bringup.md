@@ -131,5 +131,23 @@ cargo run --release -- policy --contract nrl --model MODEL.onnx --keys --vx-max 
 - 機体は description main 452cc27（3.362 kg、A010 つき）。A010 を外すと 21 g 軽い（評価では差は出なかった）。
 - 学習の評価（MuJoCo、遅れ 25 ms）: 平地の追従 90〜114 %（±0.75 m/s まで）、学習の範囲の階段・箱・斜面 39/40、
   競技リングのルート 10/10。
-- **`policy --sim` は MuJoCo 3.8.0 の共有ライブラリが要り、この変更ではまだ回していない**（モデルも
-  models/namiashi のサブモジュールが取れないので `--misa sim/tests/fixtures/namiashi/namiashi_meas.misa` を渡す）。
+- `policy --sim`（このバイナリ + MuJoCo 3.8.0、物理 5 ms、位置 PD kp25/kv0.5、旧実測モデル 3.295 kg）で T18 1499 を
+  15 s ずつ回した結果（2026-12-10）。体座標の平均速度（ランプ込み）、転倒なし、傾き最大 1〜11°:
+
+  | 指令 | 結果 | 指令 | 結果 |
+  |---|---|---|---|
+  | 前進 0.1 | +0.107 | 後退 0.2 | −0.220 |
+  | 前進 0.2 | +0.217 | 後退 0.4 | −0.442 |
+  | 前進 0.4 | +0.412 | 後退 0.75 | −0.700 |
+  | 前進 0.6 | +0.643 | 横 0.2 | +0.194 |
+  | 前進 0.75 | +0.779 | 旋回 0.8 | +0.673 rad/s |
+  | 前進 0.3 + 旋回 0.5 | +0.297 / +0.409 rad/s | 停止 | 0.000 |
+
+  前進 0.4 の頑健さ: 遅れ 40 ms（`--delay 8`）+0.406、ゲイン ×0.6（`--kp 15 --kv 0.3`）+0.395、×1.6（`--kp 40 --kv 0.8`）
+  +0.418、足の摩擦 0.4 +0.374、どれも転倒なし。
+  モデルは models/namiashi のサブモジュールが取れないので `--misa sim/tests/fixtures/namiashi/namiashi_meas.misa`:
+  ```sh
+  export MUJOCO_DYNAMIC_LINK_DIR=$HOME/.mujoco/mujoco-3.8.0/lib LD_LIBRARY_PATH=$HOME/.mujoco/mujoco-3.8.0/lib
+  cargo run --release --features sim -- policy --sim --contract nrl --model MODEL.onnx \
+      --misa sim/tests/fixtures/namiashi/namiashi_meas.misa --vx 0.4 --duration 15 --delay 4
+  ```

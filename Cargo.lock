@@ -166,18 +166,22 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 [[package]]
 name = "articara"
 version = "0.1.0"
-source = "git+https://github.com/takarakasai/articara.git#9229957fba0f940197b3df835fcd7580fe3e54d1"
+source = "git+https://github.com/takarakasai/articara.git#8d4348669ae88f1844fc1a897de5d23bf058400e"
 dependencies = [
+ "base64 0.22.1",
+ "gltf",
  "legged-estimation",
  "log",
+ "misa-biped",
+ "misa-mpc",
  "misa-wbc",
  "misarta",
  "misarta-formats",
  "mujoco-rs",
  "nalgebra",
- "parry3d",
  "quadruped-gait",
  "roxmltree",
+ "serde_json",
 ]
 
 [[package]]
@@ -1404,6 +1408,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "gltf"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3ce1918195723ce6ac74e80542c5a96a40c2b26162c1957a5cd70799b8cacf7"
+dependencies = [
+ "byteorder",
+ "gltf-json",
+ "lazy_static",
+ "serde_json",
+]
+
+[[package]]
+name = "gltf-derive"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14070e711538afba5d6c807edb74bcb84e5dbb9211a3bf5dea0dfab5b24f4c51"
+dependencies = [
+ "inflections",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "gltf-json"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6176f9d60a7eab0a877e8e96548605dedbde9190a7ae1e80bbcc1c9af03ab14"
+dependencies = [
+ "gltf-derive",
+ "serde",
+ "serde_derive",
+ "serde_json",
+]
+
+[[package]]
 name = "glutin"
 version = "0.32.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1737,6 +1777,12 @@ dependencies = [
  "serde",
  "serde_core",
 ]
+
+[[package]]
+name = "inflections"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a257582fdcde896fd96463bf2d40eefea0580021c0712a0e2b028b60b47a837a"
 
 [[package]]
 name = "inout"
@@ -2290,6 +2336,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "misa-biped"
+version = "0.1.0"
+source = "git+https://github.com/takarakasai/misa-locomotion.git?rev=a270d7b11cb16f5ce443f298f85f88753bfb9b60#a270d7b11cb16f5ce443f298f85f88753bfb9b60"
+dependencies = [
+ "misa-mpc",
+ "misa-wbc",
+ "misarta",
+ "nalgebra",
+]
+
+[[package]]
 name = "misa-core"
 version = "0.1.0"
 source = "git+https://github.com/takarakasai/misa-runner.git#0b85939b5250767ddac16b6e466f96174cad8605"
@@ -2313,6 +2370,15 @@ dependencies = [
  "thiserror 2.0.20",
  "toml",
  "wit-imu",
+]
+
+[[package]]
+name = "misa-mpc"
+version = "0.1.0"
+source = "git+https://github.com/takarakasai/misa-locomotion.git?rev=a270d7b11cb16f5ce443f298f85f88753bfb9b60#a270d7b11cb16f5ce443f298f85f88753bfb9b60"
+dependencies = [
+ "misa-wbc",
+ "nalgebra",
 ]
 
 [[package]]
@@ -2386,7 +2452,7 @@ dependencies = [
 [[package]]
 name = "misarta-formats"
 version = "0.1.0"
-source = "git+https://github.com/takarakasai/misarta.git#5f677580c460cb1b83203fd71ce31e6c83f39478"
+source = "git+https://github.com/takarakasai/misarta.git#b0aeb128cbe415219ed1667dfc9b4f0389103efc"
 dependencies = [
  "misarta",
  "nalgebra",
@@ -2769,34 +2835,6 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link",
-]
-
-[[package]]
-name = "parry3d"
-version = "0.25.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e99471b7b6870f7fe406d5611dd4b4c9b07aa3e5436b1d27e1515f9832bb0c6b"
-dependencies = [
- "approx",
- "arrayvec",
- "bitflags 2.13.2",
- "downcast-rs 2.0.2",
- "either",
- "ena",
- "foldhash 0.2.0",
- "hashbrown 0.16.1",
- "log",
- "nalgebra",
- "num-derive",
- "num-traits",
- "ordered-float",
- "rstar",
- "simba",
- "slab",
- "smallvec",
- "spade",
- "static_assertions",
- "thiserror 2.0.20",
 ]
 
 [[package]]
