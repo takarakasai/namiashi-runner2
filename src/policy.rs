@@ -186,8 +186,10 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
 }
 
 /// `--record`: 1 tick 1 行の CSV。列は t, cmd(3), q_des(12, Isaac 型順),
-/// q(12), dq(12), rpy(3), gyro(3)。実機の内蔵位置ループの応答（指令 → 実測の
-/// 遅れ・追従幅）を後から当てはめるための生データ。書けなければ止めずに警告。
+/// q(12), dq(12), rpy(3), gyro(3), tau(12), temp(12), vbus, fault。実機の内蔵位置ループの応答（指令 → 実測の
+/// 遅れ・追従幅）と、熱・電力（トルク・モータ温度・電源電圧）を後から当てはめるための生データ。
+/// tau・temp・vbus はドライバが返すときだけ入り、返さなければ空欄。vbus は読めた軸の平均、
+/// fault は 12 軸の異常ビットの OR。書けなければ止めずに警告。
 pub(crate) struct Recorder {
     w: std::io::BufWriter<std::fs::File>,
     n: u64,
@@ -203,12 +205,26 @@ impl Recorder {
                 head.push_str(&format!(",{pre}{i}"));
             }
         }
-        head.push_str(",roll,pitch,yaw,gx,gy,gz\n");
+        head.push_str(",roll,pitch,yaw,gx,gy,gz");
+        for pre in ["tau", "temp"] {
+            for i in 0..12 {
+                head.push_str(&format!(",{pre}{i}"));
+            }
+        }
+        head.push_str(",vbus,fault\n");
         w.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
         Ok(Self { w, n: 0 })
     }
 
-    pub(crate) fn row(&mut self, t: f64, cmd: [f64; 3], q_des: &[f64; 12], inp: &NamiashiObsInput, rpy: [f64; 3]) {
+    pub(crate) fn row(
+        &mut self,
+        t: f64,
+        cmd: [f64; 3],
+        q_des: &[f64; 12],
+        inp: &NamiashiObsInput,
+        rpy: [f64; 3],
+        obs: &Observation,
+    ) {
         let mut line = format!("{t:.3},{:.4},{:.4},{:.4}", cmd[0], cmd[1], cmd[2]);
         for v in q_des.iter().chain(inp.joint_q_isaac.iter()).chain(inp.joint_dq_isaac.iter()) {
             line.push_str(&format!(",{v:.5}"));
@@ -216,6 +232,18 @@ impl Recorder {
         for v in rpy.iter().chain(inp.gyro_rad_s.iter()) {
             line.push_str(&format!(",{v:.5}"));
         }
+        let (tau, temp, vbus, fault) = axis_extras(obs);
+        for v in tau.iter().chain(temp.iter()) {
+            match v {
+                Some(x) => line.push_str(&format!(",{x:.4}")),
+                None => line.push(','),
+            }
+        }
+        match vbus {
+            Some(x) => line.push_str(&format!(",{x:.3}")),
+            None => line.push(','),
+        }
+        line.push_str(&format!(",{fault}"));
         line.push('\n');
         if self.w.write_all(line.as_bytes()).is_ok() {
             self.n += 1;
@@ -226,6 +254,25 @@ impl Recorder {
         let _ = self.w.flush();
         self.n
     }
+}
+
+/// 脚 12 軸のトルク・温度（Isaac 型順）、電源電圧（読めた軸の平均）、異常ビットの OR。
+pub(crate) fn axis_extras(obs: &Observation) -> ([Option<f64>; 12], [Option<f64>; 12], Option<f64>, u32) {
+    let (mut tau, mut temp) = ([None; 12], [None; 12]);
+    let (mut vsum, mut vn, mut fault) = (0.0, 0u32, 0u32);
+    for i in 0..12 {
+        if let Some(st) = obs.get(AxisId::new(i as u16)) {
+            let j = misa_to_isaac(i);
+            tau[j] = st.torque_nm;
+            temp[j] = st.health.temperature_c;
+            if let Some(v) = st.health.voltage_v {
+                vsum += v;
+                vn += 1;
+            }
+            fault |= st.health.fault_raw;
+        }
+    }
+    (tau, temp, (vn > 0).then(|| vsum / vn as f64), fault)
 }
 
 /// 指令のクランプ: 学習包絡 ∩ 運用上限。
@@ -607,7 +654,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 if let Some(r) = rec.as_mut() {
                     let rpy = obs.imu.map(|i| i.rpy_rad).unwrap_or([0.0; 3]);
                     let q_des = if a.hold { default_isaac } else { held };
-                    r.row(run_start.elapsed().as_secs_f64(), cmd_now, &q_des, &inp, rpy);
+                    r.row(run_start.elapsed().as_secs_f64(), cmd_now, &q_des, &inp, rpy, &obs);
                 }
             }
             Err(e) => {

@@ -151,3 +151,40 @@ cargo run --release -- policy --contract nrl --model MODEL.onnx --keys --vx-max 
   cargo run --release --features sim -- policy --sim --contract nrl --model MODEL.onnx \
       --misa sim/tests/fixtures/namiashi/namiashi_meas.misa --vx 0.4 --duration 15 --delay 4
   ```
+
+## 7. 新しい機体の初日（2026-12-22 ごろ、namiashi_rl の T19 / T22）
+
+候補（namiashi_rl の `deploy/`）。どれも `--contract nrl`、MODEL.nrl.json を同じディレクトリに置く:
+
+| 順 | 方策 | 向き |
+|---|---|---|
+| 1 | `t19_s1_lw1/model_1999.onnx` | 低速の追従が素直。遅れ 60 ms・ゲイン ×0.6 には弱い |
+| 2 | `t22_s1_lw1/model_1499.onnx` | 本命。追従・熱・電力・ずれへの強さがそろう |
+
+各段で `--record` を必ず取る。列は t, cmd(3), q_des(12), q(12), dq(12), rpy, gyro, **tau(12), temp(12), vbus, fault**
+（2026-12-13 に tau 以降を追加。ドライバが返さない値は空欄）。後で namiashi_rl の `tools/real_log.py` に掛けると、
+遅れ（sim2sim 換算）・追従の幅・RMS/定格・電力・熱抵抗と熱時定数・電池電圧が出る:
+
+```sh
+~/work/keel/keel_rl_sys/.venv/bin/python ~/work/dp/namiashi_rl/tools/real_log.py day1_d_vx02.csv --from 5
+```
+
+| 段 | コマンド（`--contract nrl --model M` は略） | 時間 | 見ること |
+|---|---|---|---|
+| a 吊り・保持 | `--hold --record day1_a_hold.csv` | 60 s | 12 軸が立位、rpy 水平、temp・vbus が入っているか |
+| b 吊り・方策 | `--keys --vx-max 0.2 --wz-max 0.0 --duration 30 --record day1_b_air.csv`、W で 0.1 → 0.2 | 30 s | 片側だけ遅れる・振動する軸がない。**遅れの換算がここで出る** |
+| c 床・立位 | `--hold --duration 60 --record day1_c_stand.csv` | 60 s | 立っているだけの発熱（模型では合計約 10 W） |
+| d 床・低速 | `--vx 0.1`、次に `--vx 0.2`、各 `--duration 20 --record day1_d_vx01.csv` など | 各 20 s | 速さ（巻尺）、ふらつき |
+| e 床・連続 | `--vx 0.3 --duration 300 --heading-hold 2 0.5 --record day1_e_5min.csv` | 5 分 | **温度の上がり方 → 熱時定数**、vbus の下がり方 → 稼働時間 |
+| f 後退・横・旋回 | `--vx -0.2` / `--vy 0.15` / `--wz 0.5`、各 15 s | 各 15 s | 向きの取り違え（IMU、関節の符号） |
+
+止めどころ:
+- b で `real_log.py` の遅れの換算が **40 ms を超える**: 学習の幅（0〜40 ms）の外。T19 は使わず T22 にし、
+  バスのレート・読み戻しの周期を先に疑う。
+- b の「振れの比」が 0.7 未満、または 1.2 超: 内蔵位置ループの効きが模型（kp25 相当）と違う。ゲインを合わせてから床へ。
+- e で温度が 60 °C を超える、または上がり続けて止まらない: すぐ止める。熱時定数と熱抵抗を `real_log.py` で出し、
+  学習の熱の罰（namiashi_rl の hw.MOTOR_TAU_CONT = 1.5 N·m、データシートの定格は 1.0 N·m）を見直す材料にする。
+- fault が 0 以外: その時刻の tau・vbus を見る（電圧降下か過電流か）。
+
+電池（LiFe 1600 mAh・19.9 V、使えるのは約 27 Wh）の目安: 立位 約 95 分、0.2〜0.4 m/s で 40〜55 分、0.75 m/s で 30〜35 分
+（MuJoCo の電力 + 損失 2 割 + 計算機 5 W の仮定）。e の vbus の下がり方で直す。

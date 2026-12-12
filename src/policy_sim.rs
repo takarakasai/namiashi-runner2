@@ -246,7 +246,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         if let Some(r) = rec.as_mut() {
             let rpy = obs.imu.map(|i| i.rpy_rad).unwrap_or([0.0; 3]);
             let q_des = if a.hold { DEFAULT_ISAAC } else { held };
-            r.row(t, cmd_now, &q_des, &inp, rpy);
+            r.row(t, cmd_now, &q_des, &inp, rpy, &obs);
         }
         ring.push_back(if a.hold { DEFAULT_ISAAC } else { held });
         let delayed = ring.pop_front().unwrap_or(DEFAULT_ISAAC);
