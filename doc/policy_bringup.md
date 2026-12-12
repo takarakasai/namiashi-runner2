@@ -159,7 +159,7 @@ cargo run --release -- policy --contract nrl --model MODEL.onnx --keys --vx-max 
 | 順 | 方策 | 向き |
 |---|---|---|
 | 1 | `t19_s1_lw1/model_1999.onnx` | 低速の追従が素直。遅れ 60 ms・ゲイン ×0.6 には弱い |
-| 2 | `t22_s1_lw1/model_1499.onnx` | 本命。追従・熱・電力・ずれへの強さがそろう |
+| 2 | `t22_s1_lw1/model_1499.onnx`（このリポジトリの `policies/nrl/t22_s1_lw1/` にも同じもの） | 本命。追従・熱・電力・ずれへの強さがそろう |
 
 各段で `--record` を必ず取る。列は t, cmd(3), q_des(12), q(12), dq(12), rpy, gyro, **tau(12), temp(12), vbus, fault**
 （2026-12-13 に tau 以降を追加。ドライバが返さない値は空欄）。後で namiashi_rl の `tools/real_log.py` に掛けると、
