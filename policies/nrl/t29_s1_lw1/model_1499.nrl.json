@@ -1,0 +1,103 @@
+{
+ "contract": "namiashi_rl",
+ "onnx": "model_1499.onnx",
+ "run": "2026-12-14_17-47-11_t29_s1_lw1",
+ "n_in": 232,
+ "frame": 46,
+ "frame_layout": [
+  "cmd(3)",
+  "h(1)",
+  "gyro_b(3)",
+  "gravity_b(3)",
+  "q-default(12)",
+  "dq(12)",
+  "last_action(12)"
+ ],
+ "n_hist": 5,
+ "history_order": "oldest_first; at start, every slot = the first frame",
+ "clock": {
+  "f_low": 3.5,
+  "f_min": 2.0,
+  "s_mid": 0.3,
+  "stride_max": 0.25,
+  "yaw_to_speed": 0.15,
+  "min_speed": 0.05
+ },
+ "clock_rule": "phi=0 at start; each later tick: s=|v_xy|+yaw_to_speed*|wz| of the ramped cmd; if s>min_speed: phi+=f*dt mod 1, f=max(max(f_low-(f_low-f_min)*s/s_mid,f_min),s/stride_max); obs += (sin 2πφ, cos 2πφ)",
+ "joint_order": [
+  "FL_calf_joint",
+  "FL_hip_joint",
+  "FL_thigh_joint",
+  "FR_calf_joint",
+  "FR_hip_joint",
+  "FR_thigh_joint",
+  "RL_calf_joint",
+  "RL_hip_joint",
+  "RL_thigh_joint",
+  "RR_calf_joint",
+  "RR_hip_joint",
+  "RR_thigh_joint"
+ ],
+ "policy_to_isaac": [
+  8,
+  0,
+  4,
+  9,
+  1,
+  5,
+  10,
+  2,
+  6,
+  11,
+  3,
+  7
+ ],
+ "default_q": [
+  -1.39,
+  0.0,
+  0.695,
+  -1.39,
+  0.0,
+  0.695,
+  -1.39,
+  0.0,
+  0.695,
+  -1.39,
+  0.0,
+  0.695
+ ],
+ "action_scale": 0.25,
+ "dt": 0.02,
+ "cmd_range": {
+  "vx": [
+   -0.75,
+   0.75
+  ],
+  "vy": [
+   -0.3,
+   0.3
+  ],
+  "wz": [
+   -1.5,
+   1.5
+  ]
+ },
+ "cmd_ramp": [
+  0.5,
+  0.5,
+  2.5
+ ],
+ "inner_loop": {
+  "kp": 25.0,
+  "kd": 0.5
+ },
+ "height_cmd": {
+  "meaning": "base height over feet [m] = trunk origin z - mean(4 foot body z) + 0.016 (foot radius); stand = 0.245",
+  "range": [
+   0.12,
+   0.245
+  ],
+  "stand": 0.245,
+  "ramp_m_per_s": 1.0
+ }
+}
