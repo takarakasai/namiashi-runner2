@@ -13,6 +13,7 @@
 //! namiashi-run run    --robot robots/namiashi.toml   制御ループ（プロポ操縦）
 //! namiashi-run policy --model policy.onnx [--sim]    RL 方策（misa-policy-runner、
 //!                                                    50 Hz 位置目標のみ）
+//! namiashi-run gamepad                               ゲームパッドの入力を表示（実機に触れない）
 //! ```
 //!
 //! `policy` だけはここで受ける（go2-runner と同じ形）— misa-runner の run
@@ -23,6 +24,7 @@
 //! 制御の変更は misa-runner へ。この機体に Backend が要るようになったら
 //! （別のバスに替える、など）hayaashi-runner の `KsmBridge` を手本に足す。
 
+mod gamepad;
 mod nrl;
 mod policy;
 #[cfg(feature = "sim")]
@@ -35,6 +37,15 @@ fn main() -> std::process::ExitCode {
             .format_timestamp_millis()
             .init();
         return match policy::run(&args[1..]) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("エラー: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if args.first().map(|s| s.as_str()) == Some("gamepad") {
+        return match gamepad::monitor(&args[1..]) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("エラー: {e}");

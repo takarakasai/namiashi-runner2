@@ -31,7 +31,7 @@ use misa_runner::viz;
 use misa_runner::AppConfig;
 
 use crate::policy::{
-    cmd_clamp, load_controller, obs_input, spawn_keyboard, write_leg_targets, Args, Recorder, CONTROL_DT,
+    cmd_clamp, load_controller, obs_input, open_gamepad, spawn_keyboard, write_leg_targets, Args, Recorder, CONTROL_DT,
 };
 
 /// 物理の刻み [s]（学習側 sim.dt と同じ）。
@@ -164,7 +164,9 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     let clamp = cmd_clamp(a, &ctl);
     let cmd_shared = Arc::new(Mutex::new(clamp(a.cmd0)));
     let quit = Arc::new(AtomicBool::new(false));
-    let kb = if a.keyboard {
+    let kb = if let Some(pad) = open_gamepad(a)? {
+        Some(crate::gamepad::spawn(pad, cmd_shared.clone(), quit.clone(), clamp.clone()))
+    } else if a.keyboard {
         Some(spawn_keyboard(cmd_shared.clone(), quit.clone(), clamp.clone())?)
     } else {
         None
@@ -294,7 +296,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
             status = Instant::now();
         }
         // 実時間で回す（ヘッドレスなら速度は物理任せでもよいが、viz とキーの都合）。
-        if a.keyboard || a.viz {
+        if a.keyboard || a.gamepad || a.viz {
             let wall = Instant::now();
             let _ = wall;
             std::thread::sleep(std::time::Duration::from_secs_f64(CONTROL_DT * 0.8));

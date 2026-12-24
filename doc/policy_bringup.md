@@ -157,6 +157,44 @@ cargo run --release -- policy --contract nrl --model MODEL.onnx --keys --vx-max 
       --misa sim/tests/fixtures/namiashi/namiashi_meas.misa --vx 0.4 --duration 15 --delay 4
   ```
 
+### ゲームパッドで操縦する（`--gamepad`、8BitDo Ultimate 2C Bluetooth）
+
+`--keys` の代わり。`src/gamepad.rs`。**この機種の実物では未確認**（Linux での名前・軸・ボタンの並びは推定）。
+最初に必ず `gamepad` で並びを確かめる。
+
+SBC の準備（1 回だけ、要 sudo）:
+
+```sh
+sudo systemctl enable --now bluetooth
+sudo usermod -aG input $USER        # ログインし直すと効く
+bluetoothctl                        # power on / agent on / default-agent / scan on
+                                    # パッドをペアリング状態にして pair MAC / trust MAC / connect MAC
+```
+
+確認（プロファイルもシリアルポートも開かない = 実機に触れない）と操縦:
+
+```sh
+./target/release/namiashi-run gamepad                              # 動かした軸・押したボタンの名前が出る
+./target/release/namiashi-run gamepad --gamepad-map xbox           # 別の並びを試す
+./target/release/namiashi-run policy --contract nrl --model MODEL.onnx --gamepad --vx-max 0.15 --wz-max 0.3 --hold
+```
+
+| 操作 | 既定（`switch`） | `xbox` |
+|---|---|---|
+| 前後 / 左右 | 左スティック（ABS_Y / ABS_X） | 同じ |
+| 旋回 | 右スティック左右（ABS_RX） | 同じ |
+| 許可（押している間だけ動く） | BTN_TL（推定では ZL） | BTN_TL（L） |
+| 終了（立位に戻して脱力） | BTN_TR2（推定では ＋） | BTN_START（＋） |
+
+違っていれば `--gamepad-map vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,enable=BTN_TL,quit=BTN_START` のように書く
+（`-` は向きの反転、書かない項目は `switch` のまま）。`gamepad` の表示で、前・左・左旋回が + になるのが正しい向き。
+
+- スティックいっぱい = `--vx-max` / `--wz-max` / 学習範囲のうち狭い方。中央 12 % は不感帯。
+- 接続・再接続の直後は、許可ボタンを一度離すまで動かない。切断が分かった時点で速度 0（歩容は続き、立ったまま）。
+- **圏外・電池切れはすぐには分からない。** 無操作と区別できないので、カーネルが切断と判断するまで最後の指令が残る。
+  床に下ろす前に、`gamepad` の表示中に許可ボタンとスティックを保ったままパッドの電源を切り、「切断」が出るまでの時間を測る。
+  その間は ssh の端末の q / Space / Ctrl-C で止める。
+
 ## 7. 新しい機体の初日（2026-12-22 ごろ、namiashi_rl の T19 / T22）
 
 候補（namiashi_rl の `deploy/`）。どれも `--contract nrl`、MODEL.nrl.json を同じディレクトリに置く:

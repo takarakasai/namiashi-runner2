@@ -61,6 +61,10 @@ pub(crate) struct Args {
     pub robot: String,
     pub sim: bool,
     pub keyboard: bool,
+    /// ゲームパッド操縦（src/gamepad.rs）。デバイス（パスか名前の一部、省略で自動）と割り当て。
+    pub gamepad: bool,
+    pub gamepad_device: Option<String>,
+    pub gamepad_map: crate::gamepad::Map,
     pub cmd0: [f64; 3],
     pub wz_max: f64,
     pub vx_max: Option<f64>,
@@ -94,6 +98,7 @@ fn usage() -> String {
     "usage: namiashi-run policy --model policy.onnx [--robot robots/namiashi.toml] [--sim]\n\
      \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--duration S] [--hold]\n\
      \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
+     \x20  [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
      \x20  nrl の高さ指令つきだけ: [--height 0.245]\n\
      \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4]"
         .into()
@@ -106,6 +111,9 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         robot: "robots/namiashi.toml".into(),
         sim: false,
         keyboard: false,
+        gamepad: false,
+        gamepad_device: None,
+        gamepad_map: crate::gamepad::Map::parse("switch")?,
         cmd0: [0.0; 3],
         wz_max: f64::NAN, // 契約確定後に埋める
         vx_max: None,
@@ -137,6 +145,9 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
             "--robot" => out.robot = val(&mut it, "--robot")?.to_string(),
             "--sim" => out.sim = true,
             "--keys" | "--keyboard" => out.keyboard = true,
+            "--gamepad" => out.gamepad = true,
+            "--gamepad-device" => out.gamepad_device = Some(val(&mut it, "--gamepad-device")?.to_string()),
+            "--gamepad-map" => out.gamepad_map = crate::gamepad::Map::parse(val(&mut it, "--gamepad-map")?)?,
             "--vx" => out.cmd0[0] = num(&mut it, "--vx")?,
             "--vy" => out.cmd0[1] = num(&mut it, "--vy")?,
             "--wz" => out.cmd0[2] = num(&mut it, "--wz")?,
@@ -179,6 +190,12 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
     }
     if out.model.is_empty() {
         return Err(format!("--model が要ります\n{}", usage()));
+    }
+    if out.gamepad && (out.keyboard || out.cmd0 != [0.0; 3]) {
+        return Err("--gamepad は --keys・--vx / --vy / --wz と一緒に使えません（速度を決めるのは 1 つだけ）".into());
+    }
+    if !out.gamepad && out.gamepad_device.is_some() {
+        return Err("--gamepad-device には --gamepad も要ります".into());
     }
     if out.height.is_some() && out.contract != Contract::Nrl {
         return Err("--height は --contract nrl（高さ指令つきの方策）だけです".into());
@@ -309,6 +326,12 @@ pub(crate) fn cmd_clamp(a: &Args, ctl: &Controller) -> CmdClamp {
 
 const STEP_V: f64 = 0.05;
 const STEP_WZ: f64 = 0.05;
+
+pub(crate) fn open_gamepad(a: &Args) -> Result<Option<crate::gamepad::Pad>, String> {
+    a.gamepad
+        .then(|| crate::gamepad::Pad::open(a.gamepad_device.as_deref(), a.gamepad_map.clone()))
+        .transpose()
+}
 
 /// WASD テレオペ（別スレッド、crossterm の raw モード）。
 pub(crate) fn spawn_keyboard(
@@ -528,6 +551,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         return Err("このビルドには sim が入っていません（--features sim で有効化。MUJOCO_DYNAMIC_LINK_DIR も要る）".into());
     }
 
+    // 実機に触れる前に開く（見つからなければここで止まる）。
+    let pad = open_gamepad(&a)?;
     let mut ctl = load_controller(&a)?;
     let cfg = AppConfig::load(&a.robot)?;
     log::info!("ロボット {} のプロファイル {} を読みました", cfg.name, a.robot);
@@ -593,7 +618,9 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let clamp = cmd_clamp(&a, &ctl);
     let cmd_shared = Arc::new(Mutex::new(clamp(a.cmd0)));
     let quit = Arc::new(AtomicBool::new(false));
-    let kb = if a.keyboard {
+    let kb = if let Some(pad) = pad {
+        Some(crate::gamepad::spawn(pad, cmd_shared.clone(), quit.clone(), clamp.clone()))
+    } else if a.keyboard {
         Some(spawn_keyboard(cmd_shared.clone(), quit.clone(), clamp.clone())?)
     } else {
         eprintln!(
