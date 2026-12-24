@@ -7,6 +7,9 @@
 //! - 1 フレーム 45 値: 指令 3（ランプ後）/ ジャイロ 3（胴体系）/ 重力方向 3 /
 //!   関節角 − 既定 12 / 関節速度 12 / 前回の生の行動 12。関節は**方策の並び**
 //!   （脚 FL, FR, RL, RR ごとに calf, hip, thigh）。
+//! - 高さ指令つき（T26〜、`height_cmd` があるとき）は 1 フレーム 46 値で、指令 3 の直後に胴体の高さの指令 h [m]
+//!   （足先からの高さ）。h は開始時 `stand`、毎 tick 目標（`range` にクランプ、既定 `stand`）へ `ramp_m_per_s`·dt
+//!   ずつ近づく（namiashi_rl の BaseHeightCommand・ゲームの scripts/nrl_policy.gd と同じ）。
 //! - 履歴 `n_hist` フレーム（古い順）。最初の tick は全部の枠を最初のフレームで埋める。
 //! - 歩容のリズム信号（`clock` があるとき、T11〜）: 位相 φ は開始時 0。2 tick 目からは
 //!   ランプ後の指令の速さ s = |v_xy| + yaw_to_speed·|wz| が min_speed を超えるときだけ
@@ -23,6 +26,8 @@ use tract_onnx::prelude::*;
 use misa_policy_runner::namiashi::NamiashiObsInput;
 
 pub(crate) const FRAME: usize = 45;
+/// 高さ指令つきの 1 フレーム（指令 3 の直後に h）。
+pub(crate) const FRAME_H: usize = FRAME + 1;
 pub(crate) const N_ACT: usize = 12;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -53,6 +58,14 @@ pub(crate) struct CmdRange {
     pub wz: [f64; 2],
 }
 
+/// 胴体の高さの指令（T26〜）。h は足先からの胴体の高さ [m]。
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct HeightCfg {
+    pub range: [f64; 2],
+    pub stand: f64,
+    pub ramp_m_per_s: f64,
+}
+
 /// `MODEL.nrl.json`（namiashi_rl `tools/export_deploy.py`）。
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct NrlContract {
@@ -71,6 +84,10 @@ pub(crate) struct NrlContract {
     pub dt: f64,
     pub cmd_range: CmdRange,
     pub cmd_ramp: [f64; 3],
+    #[serde(default)]
+    pub frame_layout: Vec<String>,
+    #[serde(default)]
+    pub height_cmd: Option<HeightCfg>,
 }
 
 impl NrlContract {
@@ -85,8 +102,24 @@ impl NrlContract {
         if self.contract != "namiashi_rl" {
             return Err(format!("契約が namiashi_rl ではありません（{:?}）", self.contract));
         }
-        if self.frame != FRAME {
-            return Err(format!("1 フレームは {FRAME} 値のはず（{}）", self.frame));
+        match &self.height_cmd {
+            None if self.frame != FRAME => {
+                return Err(format!("1 フレームは {FRAME} 値のはず（{}、高さ指令なし）", self.frame));
+            }
+            Some(h) => {
+                if self.frame != FRAME_H {
+                    return Err(format!("高さ指令つきの 1 フレームは {FRAME_H} 値のはず（{}）", self.frame));
+                }
+                if !self.frame_layout.is_empty() && self.frame_layout.get(1).map(String::as_str) != Some("h(1)") {
+                    return Err(format!("高さの指令は指令 3 の直後のはず（frame_layout {:?}）", self.frame_layout));
+                }
+                if !(h.range[0] > 0.0 && h.range[0] < h.range[1] && h.range[0] <= h.stand && h.stand <= h.range[1])
+                    || !(h.ramp_m_per_s > 0.0)
+                {
+                    return Err(format!("height_cmd がおかしい: {h:?}"));
+                }
+            }
+            None => {}
         }
         let want = self.frame * self.n_hist + if self.clock.is_some() { 2 } else { 0 };
         if want != self.n_in {
@@ -123,6 +156,10 @@ impl NrlContract {
             q[k] = self.default_q[i];
         }
         q
+    }
+
+    pub(crate) fn has_height(&self) -> bool {
+        self.height_cmd.is_some()
     }
 
     /// 学習の指令範囲にクランプ。
@@ -182,7 +219,10 @@ pub(crate) struct NrlController {
     /// ランプ後の指令（観測とリズム信号が使う）。
     cmd: [f64; 3],
     phi: f64,
-    hist: Vec<[f32; FRAME]>,
+    /// ランプ後の高さの指令と、その目標（高さ指令つきのときだけ使う）。
+    h: f64,
+    h_target: f64,
+    hist: Vec<Vec<f32>>,
     last_action: [f64; N_ACT],
     held: [f64; 12],
     t: f64,
@@ -194,7 +234,23 @@ impl NrlController {
         let c = NrlContract::load(&side)?;
         let policy = NrlPolicy::load(model, c.n_in)?;
         let held = c.default_isaac();
-        Ok(Self { c, policy, cmd: [0.0; 3], phi: 0.0, hist: Vec::new(), last_action: [0.0; N_ACT], held, t: 0.0 })
+        let h = c.height_cmd.as_ref().map_or(0.0, |h| h.stand);
+        Ok(Self { c, policy, cmd: [0.0; 3], phi: 0.0, h, h_target: h, hist: Vec::new(), last_action: [0.0; N_ACT], held, t: 0.0 })
+    }
+
+    /// 高さの指令の目標 [m]（学習の範囲にクランプ）。高さ指令なしの方策では Err。
+    pub(crate) fn set_height_target(&mut self, h: f64) -> Result<f64, String> {
+        let hc = self.c.height_cmd.as_ref().ok_or("この方策は高さの指令を取りません（観測 45 値のフレーム）")?;
+        if !h.is_finite() {
+            return Err(format!("高さの指令が数ではありません（{h}）"));
+        }
+        self.h_target = h.clamp(hc.range[0], hc.range[1]);
+        Ok(self.h_target)
+    }
+
+    /// ランプ後の高さの指令（高さ指令なしなら None）。
+    pub(crate) fn height(&self) -> Option<f64> {
+        self.c.has_height().then_some(self.h)
     }
 
     pub(crate) fn default_pose_isaac(&self) -> [f64; 12] {
@@ -204,6 +260,9 @@ impl NrlController {
     pub(crate) fn reset(&mut self) {
         self.cmd = [0.0; 3];
         self.phi = 0.0;
+        if let Some(hc) = &self.c.height_cmd {
+            self.h = hc.stand;
+        }
         self.hist.clear();
         self.last_action = [0.0; N_ACT];
         self.held = self.c.default_isaac();
@@ -233,16 +292,27 @@ impl NrlController {
             let lim = self.c.cmd_ramp[k] * self.c.dt;
             self.cmd[k] += (target[k] - self.cmd[k]).clamp(-lim, lim);
         }
-        let mut f = [0.0f32; FRAME];
+        let mut f = vec![0.0f32; self.c.frame];
         for k in 0..3 {
             f[k] = self.cmd[k] as f32;
-            f[3 + k] = inp.gyro_rad_s[k] as f32;
-            f[6 + k] = inp.gravity_b[k] as f32;
+        }
+        // 高さ指令つきは指令の直後に h、残りは 1 つずれる
+        let o = if let Some(hc) = &self.c.height_cmd {
+            let lim = hc.ramp_m_per_s * self.c.dt;
+            self.h += (self.h_target - self.h).clamp(-lim, lim);
+            f[3] = self.h as f32;
+            4
+        } else {
+            3
+        };
+        for k in 0..3 {
+            f[o + k] = inp.gyro_rad_s[k] as f32;
+            f[o + 3 + k] = inp.gravity_b[k] as f32;
         }
         for (i, &k) in self.c.policy_to_isaac.iter().enumerate() {
-            f[9 + i] = (inp.joint_q_isaac[k] - self.c.default_q[i]) as f32;
-            f[21 + i] = inp.joint_dq_isaac[k] as f32;
-            f[33 + i] = self.last_action[i] as f32;
+            f[o + 6 + i] = (inp.joint_q_isaac[k] - self.c.default_q[i]) as f32;
+            f[o + 18 + i] = inp.joint_dq_isaac[k] as f32;
+            f[o + 30 + i] = self.last_action[i] as f32;
         }
         let first = self.hist.is_empty();
         if first {
@@ -293,6 +363,10 @@ mod tests {
         dq_isaac: [f64; 12],
         q_des_isaac: [f64; 12],
         phi: Option<f64>,
+        #[serde(default)]
+        h_target: Option<f64>,
+        #[serde(default)]
+        h: Option<f64>,
     }
 
     #[derive(Deserialize)]
@@ -323,6 +397,43 @@ mod tests {
         }
         // f32 の推論同士（tract と onnxruntime）の差だけが残る
         assert!(worst < 1e-4, "最大のずれ {worst:e} rad");
+    }
+
+    /// 高さ指令つき（T45、観測 232）: namiashi_rl の gamesim（観測はゲームの scripts/nrl_policy.gd と同じ）で
+    /// 閉ループに回し、高さの目標を 0.245 → 0.15 → 0.20 → 0.245 m と変えた 241 tick（make_golden_h.py）と同じ
+    /// q_des・位相・ランプ後の高さが出る。
+    #[test]
+    fn matches_python_golden_height() {
+        let model = format!("{DIR}/t45_model_1499.onnx");
+        let mut ctl = NrlController::load(&model).expect("load");
+        assert_eq!(ctl.c.n_in, 232);
+        assert_eq!(ctl.height(), Some(0.245));
+        let g: Golden = serde_json::from_str(&std::fs::read_to_string(format!("{DIR}/t45_golden.json")).unwrap()).unwrap();
+        assert!(g.ticks.len() > 200);
+        let mut worst = 0.0f64;
+        for (n, t) in g.ticks.iter().enumerate() {
+            ctl.set_height_target(t.h_target.unwrap()).unwrap();
+            let inp = NamiashiObsInput { gyro_rad_s: t.gyro, gravity_b: t.gravity, joint_q_isaac: t.q_isaac, joint_dq_isaac: t.dq_isaac };
+            let q = ctl.tick(&inp, t.cmd_target).unwrap();
+            let p = t.phi.unwrap();
+            let d = (ctl.phase() - p).abs();
+            assert!(d.min(1.0 - d) < 1e-9, "tick {n}: phi {} vs {p}", ctl.phase());
+            assert!((ctl.height().unwrap() - t.h.unwrap()).abs() < 1e-9, "tick {n}: h {:?} vs {:?}", ctl.height(), t.h);
+            for k in 0..12 {
+                worst = worst.max((q[k] - t.q_des_isaac[k]).abs());
+            }
+        }
+        assert!(worst < 1e-4, "最大のずれ {worst:e} rad");
+    }
+
+    #[test]
+    fn height_target_is_clamped_and_rejected_without_height() {
+        let mut h = NrlController::load(&format!("{DIR}/t45_model_1499.onnx")).unwrap();
+        assert_eq!(h.set_height_target(0.05).unwrap(), 0.12);
+        assert_eq!(h.set_height_target(0.40).unwrap(), 0.245);
+        let mut n = NrlController::load(&format!("{DIR}/t18_model_1499.onnx")).unwrap();
+        assert!(n.set_height_target(0.2).is_err());
+        assert_eq!(n.height(), None);
     }
 
     #[test]

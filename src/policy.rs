@@ -85,12 +85,16 @@ pub(crate) struct Args {
     /// （|wz| < 0.05）だけ。旋回の過不足と複合指令のヨー偏りを直せるが、
     /// 姿勢の代償があり得る。
     pub heading_hold_turn: bool,
+    /// `--contract nrl` の高さ指令つき（T26〜、観測 232）だけ: 胴体の高さの目標 [m]（足先から、学習の範囲 0.12〜0.245
+    /// にクランプ）。省略で立位（MODEL.nrl.json の height_cmd.stand）。
+    pub height: Option<f64>,
 }
 
 fn usage() -> String {
     "usage: namiashi-run policy --model policy.onnx [--robot robots/namiashi.toml] [--sim]\n\
      \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--duration S] [--hold]\n\
      \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
+     \x20  nrl の高さ指令つきだけ: [--height 0.245]\n\
      \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4]"
         .into()
 }
@@ -118,6 +122,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         record: None,
         heading_hold: None,
         heading_hold_turn: false,
+        height: None,
     };
     let mut it = args.iter();
     fn val<'a>(it: &mut std::slice::Iter<'a, String>, key: &str) -> Result<&'a str, String> {
@@ -167,12 +172,16 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                 out.heading_hold = Some((kp, ki));
             }
             "--heading-hold-turn" => out.heading_hold_turn = true,
+            "--height" => out.height = Some(num(&mut it, "--height")?),
             "-h" | "--help" => return Err(usage()),
             other => return Err(format!("知らないオプション: {other}\n{}", usage())),
         }
     }
     if out.model.is_empty() {
         return Err(format!("--model が要ります\n{}", usage()));
+    }
+    if out.height.is_some() && out.contract != Contract::Nrl {
+        return Err("--height は --contract nrl（高さ指令つきの方策）だけです".into());
     }
     if out.wz_max.is_nan() {
         out.wz_max = match out.contract {
@@ -443,7 +452,8 @@ impl Controller {
             Controller::Ref(_) => String::new(),
             Controller::Nrl(c) => {
                 let r = c.ramped_cmd();
-                format!("ramp=({:+.2},{:+.2},{:+.2}) φ={:.2} ", r[0], r[1], r[2], c.phase())
+                let h = c.height().map_or(String::new(), |h| format!("h={h:.3} "));
+                format!("ramp=({:+.2},{:+.2},{:+.2}) {h}φ={:.2} ", r[0], r[1], r[2], c.phase())
             }
         }
     }
@@ -471,17 +481,23 @@ impl Contract {
 pub(crate) fn load_controller(a: &Args) -> Result<Controller, String> {
     use misa_policy_runner::namiashi::RefGaitCfg;
     if a.contract == Contract::Nrl {
-        let ctl = crate::nrl::NrlController::load(&a.model)?;
+        let mut ctl = crate::nrl::NrlController::load(&a.model)?;
+        let h = match a.height {
+            Some(h) => Some(ctl.set_height_target(h)?),
+            None => ctl.height(),
+        };
         let c = &ctl.c;
         eprintln!(
-            "policy: {} を読み込みました — namiashi_rl 契約（{} 入力 = 45 × {}{}、位置目標のみ、学習 {}、\
-             学習域 vx {:.2}..{:.2} / |vy| ≤ {:.2} / |wz| ≤ {:.2}）",
+            "policy: {} を読み込みました — namiashi_rl 契約（{} 入力 = {} × {}{}、位置目標のみ、学習 {}、\
+             学習域 vx {:.2}..{:.2} / |vy| ≤ {:.2} / |wz| ≤ {:.2}{}）",
             a.model,
             c.n_in,
+            c.frame,
             c.n_hist,
             if c.clock.is_some() { " + リズム信号 2" } else { "" },
             c.run,
-            c.cmd_range.vx[0], c.cmd_range.vx[1], c.cmd_range.vy[1], c.cmd_range.wz[1].min(a.wz_max)
+            c.cmd_range.vx[0], c.cmd_range.vx[1], c.cmd_range.vy[1], c.cmd_range.wz[1].min(a.wz_max),
+            h.map_or(String::new(), |h| format!("、胴体の高さの目標 {h:.3} m"))
         );
         return Ok(Controller::Nrl(ctl));
     }

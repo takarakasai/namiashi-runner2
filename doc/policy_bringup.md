@@ -124,6 +124,11 @@ cargo run --release -- policy --contract nrl --model MODEL.onnx --keys --vx-max 
 - 状態表示に `ramp=(…) φ=…` が出る（ランプ後の指令と位相）。立ち止まると φ が止まる。
 - `cargo test nrl` が、namiashi_rl の MuJoCo sim2sim（Python）で回した T18 の 230 tick と同じ q_des を出すことを
   確かめる（`tests/fixtures/nrl/`、ずれ < 1e-4 rad）。
+- 高さ指令つき（T26〜、T27・T42・T45 など。観測 232 = 46 × 5 + 2）も読める（2026-12-24〜）。1 フレームは指令 3 の直後に
+  胴体の高さの指令 h [m]（足先から）。h は立位 0.245 から始まり、目標へ MODEL.nrl.json の `height_cmd.ramp_m_per_s`
+  （T29〜 1.0 m/s）で近づく。目標は `--height 0.20` などで与え、学習の範囲 0.12〜0.245 にクランプ（省略で 0.245）。
+  状態表示に `h=…` が出る。`cargo test nrl` が、namiashi_rl の gamesim で T45 を閉ループに回し高さの目標を
+  0.245 → 0.15 → 0.20 → 0.245 m と変えた 241 tick（`tests/fixtures/nrl/make_golden_h.py`）と同じ q_des・位相・h を出すことも確かめる。
 
 学習側の前提（実機で確かめること）:
 - 内蔵位置ループは Kp 25 / Kd 0.5 相当、遅れ 25 ms、速度上限 8 rad/s、目標の変化 6 rad/s で模擬（DR は Kp・Kd ×0.6〜1.6 程度、
