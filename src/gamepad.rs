@@ -4,7 +4,8 @@
 //!
 //! 安全の決まり:
 //! - **許可ボタンを押している間だけ**速度を出す。離す・スティックを戻すと 0。
-//! - つないだ直後と再接続の直後は、許可ボタンが一度**離れている**のを見るまで速度を出さない。
+//! - つないだ直後と再接続の直後は、許可ボタンが**離れていて、スティックが中央にある**のを一度見るまで
+//!   速度を出さない。
 //! - 読み取り失敗（切断）で 0 にして、同じパッドが戻るのを待つ。
 //! - スレッドがどう終わっても 0 に戻す（[`ZeroOnDrop`]）。
 //! - evdev は無操作だとイベントが来ない。**「来ない」を切断とは見なさない。** そのため Bluetooth の
@@ -136,14 +137,16 @@ pub(crate) struct PadOut {
 /// 許可ボタンの状態機械。
 #[derive(Default)]
 struct Gate {
-    /// 接続後に許可ボタンが離れているのを見た。
+    /// 接続後に、許可ボタンが離れていて全軸が中央にあるのを見た。
     armed: bool,
 }
 
 impl Gate {
     fn command(&mut self, f: &Frame, clamp: &CmdClamp) -> [f64; 3] {
         if !f.enable {
-            self.armed = true;
+            // 最初の入力が届くまでカーネルの軸の値は 0。範囲が 0..65535 のパッドでは「端まで倒した」に
+            // 見えるので、全軸が中央にあるのも見てから有効にする。
+            self.armed |= f.axes == [0.0; 3];
             return [0.0; 3];
         }
         if !self.armed {
@@ -406,6 +409,18 @@ mod tests {
     }
 
     #[test]
+    fn gate_waits_for_centred_sticks_after_connect() {
+        let clamp = clamp();
+        let mut g = Gate::default();
+        let f = |x: f64, enable| Frame { axes: [x, 0.0, 0.0], enable, quit: false };
+        // Kernel reports raw 0 (= full deflection on 0..65535) until the first input report.
+        g.command(&f(1.0, false), &clamp);
+        assert_eq!(g.command(&f(1.0, true), &clamp), [0.0; 3]);
+        g.command(&f(0.0, false), &clamp);
+        assert!(g.command(&f(1.0, true), &clamp)[0] > 0.0);
+    }
+
+    #[test]
     fn normalize_center_ends_deadband() {
         for (lo, hi) in [(0, 65535), (-32768, 32767), (0, 255)] {
             assert_eq!(normalize(lo, lo, hi), -1.0);
@@ -448,7 +463,7 @@ mod tests {
     fn enable_must_be_released_once_after_connect() {
         let (mut g, c) = (Gate::default(), clamp());
         assert_eq!(g.command(&frame([1.0; 3], true), &c), [0.0; 3]);
-        g.command(&frame([1.0; 3], false), &c);
+        g.command(&frame([0.0; 3], false), &c);
         assert_ne!(g.command(&frame([1.0; 3], true), &c), [0.0; 3]);
     }
 
