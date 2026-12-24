@@ -35,6 +35,8 @@ use misa_runner::misa_hal::ch348::PortMap;
 use misa_runner::runner::{start_serial, RunOptions};
 use misa_runner::AppConfig;
 
+use crate::operator::{Action, Operator};
+
 /// 推論と指令の周期（学習時の decimation 4 × 5 ms）。
 pub(crate) const CONTROL_DT: f64 = 0.02;
 /// 実測姿勢 → 立位のランプ [s]。
@@ -63,6 +65,8 @@ pub(crate) struct Args {
     pub keyboard: bool,
     /// ゲームパッド操縦（src/gamepad.rs）。デバイス（パスか名前の一部、省略で自動）と割り当て。
     pub gamepad: bool,
+    /// S.BUS プロポで操縦する（`--gamepad` と併用可、調停は src/operator.rs）。実機だけ。
+    pub sbus: bool,
     pub gamepad_device: Option<String>,
     pub gamepad_map: crate::gamepad::Map,
     pub cmd0: [f64; 3],
@@ -98,7 +102,7 @@ fn usage() -> String {
     "usage: namiashi-run policy --model policy.onnx [--robot robots/namiashi.toml] [--sim]\n\
      \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--duration S] [--hold]\n\
      \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
-     \x20  [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
+     \x20  [--sbus] [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
      \x20  nrl の高さ指令つきだけ: [--height 0.245]\n\
      \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4]"
         .into()
@@ -112,6 +116,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         sim: false,
         keyboard: false,
         gamepad: false,
+        sbus: false,
         gamepad_device: None,
         gamepad_map: crate::gamepad::Map::parse("switch")?,
         cmd0: [0.0; 3],
@@ -146,6 +151,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
             "--sim" => out.sim = true,
             "--keys" | "--keyboard" => out.keyboard = true,
             "--gamepad" => out.gamepad = true,
+            "--sbus" => out.sbus = true,
             "--gamepad-device" => out.gamepad_device = Some(val(&mut it, "--gamepad-device")?.to_string()),
             "--gamepad-map" => out.gamepad_map = crate::gamepad::Map::parse(val(&mut it, "--gamepad-map")?)?,
             "--vx" => out.cmd0[0] = num(&mut it, "--vx")?,
@@ -191,8 +197,11 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
     if out.model.is_empty() {
         return Err(format!("--model が要ります\n{}", usage()));
     }
-    if out.gamepad && (out.keyboard || out.cmd0 != [0.0; 3]) {
-        return Err("--gamepad は --keys・--vx / --vy / --wz と一緒に使えません（速度を決めるのは 1 つだけ）".into());
+    if (out.gamepad || out.sbus) && (out.keyboard || out.cmd0 != [0.0; 3]) {
+        return Err("--gamepad / --sbus は --keys・--vx / --vy / --wz と一緒に使えません".into());
+    }
+    if out.sbus && out.sim {
+        return Err("--sbus は実機だけです（受信機は機体の CH348 基板の先にある）。--sim では --gamepad か --keys を使ってください".into());
     }
     if !out.gamepad && out.gamepad_device.is_some() {
         return Err("--gamepad-device には --gamepad も要ります".into());
@@ -560,16 +569,35 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     // ── 接続と立ち上げ（misa-runner の run と同じ手順）──
     let map = PortMap::discover().map_err(|e| e.to_string())?;
     let plant = misa_runner::plant::SerialPlant::connect_with(&cfg, &map)?;
-    let pilot = misa_runner::pilot::SbusPilot::connect_with(&cfg, &map, true)?;
     let opts = RunOptions {
-        allow_no_sbus: true,
+        allow_no_sbus: !a.sbus,
         ..RunOptions::default()
     };
-    let mut plant = start_serial(&cfg, &opts, plant, &pilot)?;
+    let (mut plant, sbus, _pilot) = if a.sbus {
+        let mut s = crate::operator::Sbus::connect(&cfg, &map)?;
+        // start_serial も CH5 を見るが、フェイルセーフ中の保持値でも通るので先にリンクごと確かめる
+        // （この後で原点の張り直しが走り得る）。
+        s.wait_relax();
+        (start_serial(&cfg, &opts, plant, &s.pilot)?, Some(s), None)
+    } else {
+        let pilot = misa_runner::pilot::SbusPilot::connect_with(&cfg, &map, true)?;
+        (start_serial(&cfg, &opts, plant, &pilot)?, None, Some(pilot))
+    };
     let n = plant.axes().len();
     let max_speed = cfg.hardware.default_max_speed_rad_s();
     let mut obs = Observation::empty(n, 4);
     let mut cmd = Command::idle(n);
+
+    let clamp = cmd_clamp(&a, &ctl);
+    let quit = Arc::new(AtomicBool::new(false));
+    let mut op = (pad.is_some() || sbus.is_some())
+        .then(|| Operator::start(pad, sbus, quit.clone(), clamp.clone()));
+    if let Some(o) = op.as_mut() {
+        if !o.wait_stand() {
+            eprintln!("policy: 励磁せずに終了しました\r");
+            return Ok(());
+        }
+    }
 
     plant.arm()?;
     // 脱力のまま数周期回して 12 軸と IMU を読む。
@@ -602,7 +630,16 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     // ── A: 実測姿勢 → 立位へランプ ──
     eprintln!("policy: 立位へ {RAMP_SECS} s でランプします");
     let ramp_n = (RAMP_SECS / CONTROL_DT) as u64;
+    // ランプ中も CH5 の脱力と終了操作を見る。
+    let mut relax = false;
+    let stop = |op: &mut Option<Operator>, relax: &mut bool| {
+        *relax = *relax || op.as_mut().is_some_and(|o| o.poll() == Action::Relax);
+        *relax || quit.load(Ordering::Relaxed)
+    };
     for i in 0..=ramp_n {
+        if stop(&mut op, &mut relax) {
+            break;
+        }
         let p = i as f64 / ramp_n as f64;
         let q: [f64; 12] = core::array::from_fn(|j| (1.0 - p) * start_isaac[j] + p * default_isaac[j]);
         write_leg_targets(&mut cmd, &q, 0.0, 0.0, max_speed);
@@ -610,16 +647,17 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         sleep_until_next(&mut tick);
     }
     for _ in 0..(0.5 / CONTROL_DT) as u64 {
+        if stop(&mut op, &mut relax) {
+            break;
+        }
         plant.exchange(&cmd, &mut obs)?;
         sleep_until_next(&mut tick);
     }
 
     // ── B: 方策ループ ──
-    let clamp = cmd_clamp(&a, &ctl);
     let cmd_shared = Arc::new(Mutex::new(clamp(a.cmd0)));
-    let quit = Arc::new(AtomicBool::new(false));
-    let kb = if let Some(pad) = pad {
-        Some(crate::gamepad::spawn(pad, cmd_shared.clone(), quit.clone(), clamp.clone()))
+    let kb = if op.is_some() {
+        None
     } else if a.keyboard {
         Some(spawn_keyboard(cmd_shared.clone(), quit.clone(), clamp.clone())?)
     } else {
@@ -655,14 +693,21 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         if a.hold { "--hold — 方策は走らせず立位を保持して観測だけ表示します" } else { "RUNNING" }
     );
 
-    while !quit.load(Ordering::Relaxed) {
+    while !relax && !quit.load(Ordering::Relaxed) {
         if let Some(d) = a.duration {
             if run_start.elapsed().as_secs_f64() >= d {
                 break;
             }
         }
         plant.exchange(&cmd, &mut obs)?;
-        let cmd_user = *cmd_shared.lock().unwrap();
+        let cmd_user = match op.as_mut().map(Operator::poll) {
+            Some(Action::Relax) => {
+                relax = true;
+                break;
+            }
+            Some(Action::Drive(c)) => c,
+            None => *cmd_shared.lock().unwrap(),
+        };
         let cmd_now = match servo.as_mut() {
             Some(sv) => sv.apply(obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0), cmd_user, CONTROL_DT),
             None => cmd_user,
@@ -721,7 +766,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 cmd_now[0],
                 cmd_now[1],
                 cmd_now[2],
-                ctl.status(),
+                ctl.status() + &op.as_ref().map_or(String::new(), Operator::status),
                 imu.rpy_rad[0],
                 imu.rpy_rad[1],
                 imu.gyro_rad_s[2],
@@ -745,11 +790,18 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         }
         return Err(msg);
     }
+    if relax {
+        eprintln!("\r\npolicy: CH5 が脱力です。脱力して終了します\r");
+        return plant.disarm();
+    }
     eprintln!("\r\npolicy: 立位へ戻して脱力します\r");
     let (inp_end, _) = obs_input(&obs)?;
     let from = inp_end.joint_q_isaac;
     let down_n = (1.0 / CONTROL_DT) as u64;
     for i in 0..=down_n {
+        if op.as_mut().is_some_and(|o| o.poll() == Action::Relax) {
+            break;
+        }
         let p = i as f64 / down_n as f64;
         let q: [f64; 12] = core::array::from_fn(|j| (1.0 - p) * from[j] + p * default_isaac[j]);
         write_leg_targets(&mut cmd, &q, 0.0, 0.0, max_speed);

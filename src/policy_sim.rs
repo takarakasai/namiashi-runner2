@@ -164,9 +164,9 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     let clamp = cmd_clamp(a, &ctl);
     let cmd_shared = Arc::new(Mutex::new(clamp(a.cmd0)));
     let quit = Arc::new(AtomicBool::new(false));
-    let kb = if let Some(pad) = open_gamepad(a)? {
-        Some(crate::gamepad::spawn(pad, cmd_shared.clone(), quit.clone(), clamp.clone()))
-    } else if a.keyboard {
+    let mut op = open_gamepad(a)?
+        .map(|p| crate::operator::Operator::start(Some(p), None, quit.clone(), clamp.clone()));
+    let kb = if a.keyboard {
         Some(spawn_keyboard(cmd_shared.clone(), quit.clone(), clamp.clone())?)
     } else {
         None
@@ -216,7 +216,11 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
                 break;
             }
         }
-        let cmd_user = *cmd_shared.lock().unwrap();
+        let cmd_user = match op.as_mut().map(|o| o.poll()) {
+            Some(crate::operator::Action::Drive(c)) => c,
+            Some(crate::operator::Action::Relax) => break, // --sbus は --sim で弾くので来ない
+            None => *cmd_shared.lock().unwrap(),
+        };
         let cmd_now = match servo.as_mut() {
             Some(sv) => sv.apply(obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0), cmd_user, CONTROL_DT),
             None => cmd_user,

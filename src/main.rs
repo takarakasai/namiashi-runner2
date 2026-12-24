@@ -26,6 +26,7 @@
 
 mod gamepad;
 mod nrl;
+mod operator;
 mod policy;
 #[cfg(feature = "sim")]
 mod policy_sim;

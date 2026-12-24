@@ -1,6 +1,6 @@
 //! ゲームパッド操縦（Linux evdev、`policy --gamepad`）と、割り当ての確認表示（`namiashi-run gamepad`）。
 //!
-//! 指令はキーボード（`policy.rs` の `spawn_keyboard`）と同じ共有変数に書き、同じクランプを通す。
+//! ここは許可ボタンを通した速度を [`PadOut`] に書くまで。S.BUS との調停は `operator.rs`。
 //!
 //! 安全の決まり:
 //! - **許可ボタンを押している間だけ**速度を出す。離す・スティックを戻すと 0。
@@ -125,6 +125,14 @@ struct Frame {
     quit: bool,
 }
 
+/// 制御ループへ渡す値。`cmd` は許可ボタンとクランプを通した後の速度。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PadOut {
+    pub cmd: [f64; 3],
+    /// 許可ボタンが押されている（切断中は false）。
+    pub enable: bool,
+}
+
 /// 許可ボタンの状態機械。
 #[derive(Default)]
 struct Gate {
@@ -141,13 +149,7 @@ impl Gate {
         if !self.armed {
             return [0.0; 3];
         }
-        // スティックいっぱい = その向きの上限（--vx-max / --wz-max / 学習範囲のうち狭い方）。
-        let c = core::array::from_fn(|i| {
-            let mut full = [0.0; 3];
-            full[i] = 100.0f64.copysign(f.axes[i]);
-            clamp(full)[i].abs() * f.axes[i]
-        });
-        clamp(c)
+        crate::operator::scale(f.axes, clamp)
     }
 }
 
@@ -255,28 +257,28 @@ fn candidates(name: Option<&str>) -> Vec<(String, Device)> {
         .collect()
 }
 
-fn set(cmd: &Mutex<[f64; 3]>, v: [f64; 3]) {
-    *cmd.lock().unwrap_or_else(|e| e.into_inner()) = v;
+fn set(out: &Mutex<PadOut>, v: PadOut) {
+    *out.lock().unwrap_or_else(|e| e.into_inner()) = v;
 }
 
 /// スレッドが終わる（panic も含む）ときに速度を 0 に戻す。
-struct ZeroOnDrop(Arc<Mutex<[f64; 3]>>);
+struct ZeroOnDrop(Arc<Mutex<PadOut>>);
 
 impl Drop for ZeroOnDrop {
     fn drop(&mut self) {
-        set(&self.0, [0.0; 3]);
+        set(&self.0, PadOut::default());
     }
 }
 
 fn run_loop<S: Source>(
     src: S,
     mut reopen: impl FnMut() -> Option<S>,
-    cmd: Arc<Mutex<[f64; 3]>>,
+    out: Arc<Mutex<PadOut>>,
     quit: &AtomicBool,
     clamp: &CmdClamp,
     (poll, retry): (Duration, Duration),
 ) {
-    let _zero = ZeroOnDrop(cmd.clone());
+    let _zero = ZeroOnDrop(out.clone());
     let mut src = Some(src);
     let mut gate = Gate::default();
     while !quit.load(Ordering::Relaxed) {
@@ -296,11 +298,11 @@ fn run_loop<S: Source>(
                     quit.store(true, Ordering::Relaxed);
                     break;
                 }
-                set(&cmd, gate.command(&f, clamp));
+                set(&out, PadOut { cmd: gate.command(&f, clamp), enable: f.enable });
                 std::thread::sleep(poll);
             }
             Err(e) => {
-                set(&cmd, [0.0; 3]);
+                set(&out, PadOut::default());
                 src = None;
                 eprintln!("\r\npolicy: ゲームパッドが切れました（{e}）。速度 0 にして再接続を待ちます\r");
             }
@@ -310,45 +312,18 @@ fn run_loop<S: Source>(
 
 pub(crate) fn spawn(
     pad: Pad,
-    cmd: Arc<Mutex<[f64; 3]>>,
+    out: Arc<Mutex<PadOut>>,
     quit: Arc<AtomicBool>,
     clamp: CmdClamp,
 ) -> std::thread::JoinHandle<()> {
     eprintln!(
-        "policy: ゲームパッド {} — {:?} を押している間だけ動く、{:?} = 終了（立位に戻して脱力）。端末の q / Space / Ctrl-C でも終了\r",
+        "policy: ゲームパッド {} — {:?} を押している間だけ動く、{:?} = 終了（立位に戻して脱力）\r",
         pad.label, pad.map.enable, pad.map.quit
     );
     let (id, map) = (pad.id.clone(), pad.map.clone());
     std::thread::spawn(move || {
-        let keys = spawn_quit_keys(quit.clone());
-        run_loop(pad, || Pad::reopen(&id, &map), cmd, &quit, &clamp, (POLL, REOPEN));
-        if let Some(k) = keys {
-            let _ = k.join();
-        }
+        run_loop(pad, || Pad::reopen(&id, &map), out, &quit, &clamp, (POLL, REOPEN));
     })
-}
-
-/// 端末からの停止（パッドが圏外になったときの予備）。速度は触らない。
-fn spawn_quit_keys(quit: Arc<AtomicBool>) -> Option<std::thread::JoinHandle<()>> {
-    use crossterm::event::{self, Event, KeyCode as K, KeyModifiers};
-    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-    if let Err(e) = enable_raw_mode() {
-        eprintln!("policy: 端末のキーは使えません（{e}）。停止はゲームパッドの終了ボタンだけです");
-        return None;
-    }
-    Some(std::thread::spawn(move || {
-        while !quit.load(Ordering::Relaxed) {
-            if let Ok(true) = event::poll(Duration::from_millis(100)) {
-                if let Ok(Event::Key(k)) = event::read() {
-                    let ctrl_c = k.code == K::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
-                    if ctrl_c || matches!(k.code, K::Char('q') | K::Char(' ') | K::Esc) {
-                        quit.store(true, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
-        let _ = disable_raw_mode();
-    }))
 }
 
 /// `namiashi-run gamepad [--gamepad-device D] [--gamepad-map M]`: 入力の表示だけ。
@@ -480,19 +455,19 @@ mod tests {
     /// 台本どおりに返す入力。返す直前に共有指令の値を記録する。
     struct Script {
         steps: VecDeque<io::Result<Frame>>,
-        cmd: Arc<Mutex<[f64; 3]>>,
+        cmd: Arc<Mutex<PadOut>>,
         seen: Arc<Mutex<Vec<[f64; 3]>>>,
     }
     impl Source for Script {
         fn poll(&mut self) -> io::Result<Frame> {
-            self.seen.lock().unwrap().push(*self.cmd.lock().unwrap());
+            self.seen.lock().unwrap().push(self.cmd.lock().unwrap().cmd);
             self.steps.pop_front().expect("台本切れ")
         }
     }
 
     #[test]
     fn disconnect_zeroes_and_reconnect_needs_release() {
-        let cmd = Arc::new(Mutex::new([0.0; 3]));
+        let cmd = Arc::new(Mutex::new(PadOut::default()));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let script = |steps: Vec<io::Result<Frame>>| Script { steps: steps.into(), cmd: cmd.clone(), seen: seen.clone() };
         let go = || Ok(frame([1.0, 0.0, 0.0], true));
@@ -511,7 +486,7 @@ mod tests {
         let quit = AtomicBool::new(false);
         let (at_reopen, mut tries) = (Arc::new(Mutex::new([9.0; 3])), 0);
         let reopen = || {
-            *at_reopen.lock().unwrap() = *cmd.lock().unwrap();
+            *at_reopen.lock().unwrap() = cmd.lock().unwrap().cmd;
             tries += 1;
             if tries < 3 { None } else { second.take() }
         };
@@ -521,12 +496,12 @@ mod tests {
         let z = [0.0; 3];
         let v = [0.2, 0.0, 0.0];
         assert_eq!(*seen.lock().unwrap(), vec![z, z, v, v, z, z, z, v]);
-        assert_eq!(*cmd.lock().unwrap(), z, "終了時は 0");
+        assert_eq!(*cmd.lock().unwrap(), PadOut::default(), "終了時は 0");
     }
 
     #[test]
     fn panic_in_source_zeroes() {
-        let cmd = Arc::new(Mutex::new([0.0; 3]));
+        let cmd = Arc::new(Mutex::new(PadOut::default()));
         let s = Script {
             steps: vec![Ok(frame([0.0; 3], false)), Ok(frame([1.0; 3], true))].into(),
             cmd: cmd.clone(),
@@ -538,6 +513,6 @@ mod tests {
         })
         .join();
         assert!(r.is_err());
-        assert_eq!(*cmd.lock().unwrap_or_else(|e| e.into_inner()), [0.0; 3]);
+        assert_eq!(*cmd.lock().unwrap_or_else(|e| e.into_inner()), PadOut::default());
     }
 }
