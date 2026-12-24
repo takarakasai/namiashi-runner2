@@ -374,6 +374,22 @@ pub(crate) fn open_gamepad(a: &Args) -> Result<Option<crate::gamepad::Pad>, Stri
 }
 
 /// WASD テレオペ（別スレッド、crossterm の raw モード）。
+/// 大文字（Shift / Caps Lock）と全角を小文字の半角にそろえる。`q`（終了）が黙って無視されないように。
+fn normalize_key(code: crossterm::event::KeyCode) -> crossterm::event::KeyCode {
+    use crossterm::event::KeyCode;
+    match code {
+        KeyCode::Char(c) => {
+            let half = match c {
+                '\u{3000}' => ' ',
+                '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+                _ => c,
+            };
+            KeyCode::Char(half.to_ascii_lowercase())
+        }
+        other => other,
+    }
+}
+
 pub(crate) fn spawn_keyboard(
     cmd: Arc<Mutex<[f64; 3]>>,
     quit: Arc<AtomicBool>,
@@ -399,7 +415,7 @@ pub(crate) fn spawn_keyboard(
             if let Ok(true) = event::poll(Duration::from_millis(100)) {
                 if let Ok(Event::Key(k)) = event::read() {
                     let mut c = cmd.lock().unwrap();
-                    match k.code {
+                    match normalize_key(k.code) {
                         KeyCode::Char('w') | KeyCode::Up => c[0] += STEP_V,
                         KeyCode::Char('s') | KeyCode::Down => c[0] -= STEP_V,
                         KeyCode::Char('a') | KeyCode::Left => c[2] += STEP_WZ,
@@ -415,7 +431,9 @@ pub(crate) fn spawn_keyboard(
                             quit.store(true, Ordering::Relaxed);
                             break;
                         }
-                        _ => {}
+                        other => {
+                            eprint!("\r\npolicy: このキーは使いません: {other:?}（日本語入力はオフに）\r\n");
+                        }
                     }
                     *c = clamp(*c);
                     eprint!("\rpolicy: cmd=({:+.2},{:+.2},{:+.2})      ", c[0], c[1], c[2]);
@@ -1043,5 +1061,21 @@ mod smooth_tests {
             s.step([1.0; 12]);
         }
         assert!((s.step([1.0; 12])[0] - 1.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::normalize_key;
+    use crossterm::event::KeyCode;
+
+    #[test]
+    fn upper_and_full_width_keys_are_accepted() {
+        for c in ['w', 'W', '\u{ff57}', '\u{ff37}'] {
+            assert_eq!(normalize_key(KeyCode::Char(c)), KeyCode::Char('w'));
+        }
+        assert_eq!(normalize_key(KeyCode::Char('\u{ff51}')), KeyCode::Char('q'));
+        assert_eq!(normalize_key(KeyCode::Char('\u{3000}')), KeyCode::Char(' '));
+        assert_eq!(normalize_key(KeyCode::Up), KeyCode::Up);
     }
 }
