@@ -551,6 +551,67 @@ pub(crate) fn load_controller(a: &Args) -> Result<Controller, String> {
     Ok(ctl)
 }
 
+/// 脱力の要求が全部の軸に届くまで待つ時間（1 回ぶん。2 回送る）。
+const DISARM_SETTLE: Duration = Duration::from_millis(100);
+
+/// **どの経路で抜けても脱力を届けてから Plant を畳む。**
+///
+/// `disarm` はバススレッドへの要求をキューに積むだけで、直後に Plant を drop するとスレッドが先に止まり、
+/// Disable が届かない軸が残る（2026-12-24 の実機: `--hold` の終了後に RL の thigh / calf が保持したまま
+/// 残った）。`run` は送ってから 100 ms 待つ。ここでは `?` での早期復帰と panic も含めて Drop で必ず通す。
+struct Relaxing<P: Plant> {
+    plant: P,
+    quit: Arc<AtomicBool>,
+}
+
+impl<P: Plant> std::ops::Deref for Relaxing<P> {
+    type Target = P;
+    fn deref(&self) -> &P {
+        &self.plant
+    }
+}
+
+impl<P: Plant> std::ops::DerefMut for Relaxing<P> {
+    fn deref_mut(&mut self) -> &mut P {
+        &mut self.plant
+    }
+}
+
+impl<P: Plant> Drop for Relaxing<P> {
+    /// 端末が切れていると `eprintln!` は panic するので、ここでは何も表示しない。
+    fn drop(&mut self) {
+        // キー入力のスレッドにも知らせる（端末の raw モードを戻させる）。
+        self.quit.store(true, Ordering::Relaxed);
+        for _ in 0..2 {
+            let _ = self.plant.disarm();
+            std::thread::sleep(DISARM_SETTLE);
+        }
+    }
+}
+
+static SIGNALED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    SIGNALED.store(true, Ordering::Relaxed);
+}
+
+/// Ctrl-C・kill・SSH の切断（SIGHUP）でも、既定の「即終了 = モータは保持のまま」にせず終了操作として扱う。
+fn quit_on_signal(quit: Arc<AtomicBool>) {
+    let h = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: ハンドラは atomic への store だけ（async-signal-safe）。
+    unsafe {
+        for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::signal(s, h);
+        }
+    }
+    std::thread::spawn(move || {
+        while !SIGNALED.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        quit.store(true, Ordering::Relaxed);
+    });
+}
+
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let a = parse(args)?;
     if a.sim {
@@ -573,7 +634,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         allow_no_sbus: !a.sbus,
         ..RunOptions::default()
     };
-    let (mut plant, sbus, _pilot) = if a.sbus {
+    let (plant, sbus, _pilot) = if a.sbus {
         let mut s = crate::operator::Sbus::connect(&cfg, &map)?;
         // start_serial も CH5 を見るが、フェイルセーフ中の保持値でも通るので先にリンクごと確かめる
         // （この後で原点の張り直しが走り得る）。
@@ -590,6 +651,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
 
     let clamp = cmd_clamp(&a, &ctl);
     let quit = Arc::new(AtomicBool::new(false));
+    quit_on_signal(quit.clone());
+    let mut plant = Relaxing { plant, quit: quit.clone() };
     let mut op = (pad.is_some() || sbus.is_some())
         .then(|| Operator::start(pad, sbus, quit.clone(), clamp.clone()));
     if let Some(o) = op.as_mut() {
@@ -627,8 +690,22 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         }
     };
 
+    // キーはランプの前から受ける（動き出しの途中でも止められるように）。
+    let cmd_shared = Arc::new(Mutex::new(clamp(a.cmd0)));
+    let kb = if op.is_some() {
+        None
+    } else if a.keyboard {
+        Some(spawn_keyboard(cmd_shared.clone(), quit.clone(), clamp.clone())?)
+    } else {
+        eprintln!(
+            "policy: キーボード無効。vx={:.2} vy={:.2} wz={:.2} を保持",
+            a.cmd0[0], a.cmd0[1], a.cmd0[2]
+        );
+        None
+    };
+
     // ── A: 実測姿勢 → 立位へランプ ──
-    eprintln!("policy: 立位へ {RAMP_SECS} s でランプします");
+    eprintln!("policy: 立位へ {RAMP_SECS} s でランプします（q / Ctrl-C でその場で脱力）\r");
     let ramp_n = (RAMP_SECS / CONTROL_DT) as u64;
     // ランプ中も CH5 の脱力と終了操作を見る。
     let mut relax = false;
@@ -654,19 +731,17 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         sleep_until_next(&mut tick);
     }
 
+    // 立ち上がりの途中で止めたら、立位まで行かずにその場で脱力する。
+    if relax || quit.load(Ordering::Relaxed) {
+        eprintln!("\r\npolicy: 立ち上がりを中止しました。脱力します\r");
+        drop(plant);
+        if let Some(h) = kb {
+            let _ = h.join();
+        }
+        return Ok(());
+    }
+
     // ── B: 方策ループ ──
-    let cmd_shared = Arc::new(Mutex::new(clamp(a.cmd0)));
-    let kb = if op.is_some() {
-        None
-    } else if a.keyboard {
-        Some(spawn_keyboard(cmd_shared.clone(), quit.clone(), clamp.clone())?)
-    } else {
-        eprintln!(
-            "policy: キーボード無効。vx={:.2} vy={:.2} wz={:.2} を保持",
-            a.cmd0[0], a.cmd0[1], a.cmd0[2]
-        );
-        None
-    };
     ctl.reset();
     let mut held = ctl.hold();
     let mut faults: u32 = 0;
@@ -813,4 +888,105 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         let _ = h.join();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod relax_tests {
+    use super::*;
+    use misa_runner::misa_core::{AxisTable, PlantCaps};
+    use std::sync::mpsc::{channel, Sender};
+
+    /// 実機のバスと同じく、要求は別スレッドが処理し、drop で先に停止フラグが立つ。
+    struct SlowBus {
+        tx: Sender<()>,
+        stop: Arc<AtomicBool>,
+        th: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl SlowBus {
+        fn new(off: Arc<AtomicBool>) -> Self {
+            let (tx, rx) = channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let s = stop.clone();
+            let th = std::thread::spawn(move || {
+                while !s.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    if !s.load(Ordering::Relaxed) && rx.try_recv().is_ok() {
+                        off.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+            Self { tx, stop, th: Some(th) }
+        }
+    }
+
+    impl Drop for SlowBus {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = self.th.take().unwrap().join();
+        }
+    }
+
+    impl Plant for SlowBus {
+        fn axes(&self) -> &AxisTable {
+            unimplemented!()
+        }
+        fn capabilities(&self) -> &PlantCaps {
+            unimplemented!()
+        }
+        fn arm(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn disarm(&mut self) -> Result<(), String> {
+            self.tx.send(()).map_err(|e| e.to_string())
+        }
+        fn exchange(&mut self, _: &Command, _: &mut Observation) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn disarm_reaches_the_bus_on_every_exit() {
+        // 直す前の経路: 送ってすぐ畳むと届かない。
+        let off = Arc::new(AtomicBool::new(false));
+        let mut bare = SlowBus::new(off.clone());
+        bare.disarm().unwrap();
+        drop(bare);
+        assert!(!off.load(Ordering::Relaxed), "模型が不具合を再現していない");
+
+        let guard = |off: &Arc<AtomicBool>| Relaxing {
+            plant: SlowBus::new(off.clone()),
+            quit: Arc::new(AtomicBool::new(false)),
+        };
+        // 通常の復帰
+        let off = Arc::new(AtomicBool::new(false));
+        drop(guard(&off));
+        assert!(off.load(Ordering::Relaxed));
+        // `?` での早期復帰
+        let off = Arc::new(AtomicBool::new(false));
+        let r = (|| -> Result<(), String> {
+            let _p = guard(&off);
+            Err::<(), _>("途中のエラー".to_string())?;
+            Ok(())
+        })();
+        assert!(r.is_err() && off.load(Ordering::Relaxed));
+        // panic（端末が切れたときの eprintln! など）
+        let off = Arc::new(AtomicBool::new(false));
+        let g = guard(&off);
+        let r = std::thread::spawn(move || {
+            let _p = g;
+            panic!("テスト用");
+        })
+        .join();
+        assert!(r.is_err() && off.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn signal_becomes_quit() {
+        let quit = Arc::new(AtomicBool::new(false));
+        quit_on_signal(quit.clone());
+        unsafe { libc::raise(libc::SIGHUP) };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(quit.load(Ordering::Relaxed));
+    }
 }
