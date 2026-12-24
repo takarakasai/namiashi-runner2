@@ -159,7 +159,9 @@ cargo run --release -- policy --contract nrl --model MODEL.onnx --keys --vx-max 
 
 ### ゲームパッドで操縦する（`--gamepad`、8BitDo Ultimate 2C Bluetooth）
 
-`--keys` の代わり。`src/gamepad.rs`。**この機種の実物では未確認**（Linux での名前・軸・ボタンの並びは推定）。
+`--keys` の代わり。`src/gamepad.rs`。カーネルに `hid-nintendo` が要る（SBC の 5.15 には無く、5.16 のソースからビルド）。
+割り当ては `--gamepad-map xbox`（開発 PC の hid-nintendo で前・左・左旋回・L1・＋ を実物確認）。
+Bluetooth の電源断はカーネルが気付くまで約 20 秒かかるので、IMU デバイスのデータが 300 ms 途絶えたら速度 0 にする。
 最初に必ず `gamepad` で並びを確かめる。
 
 SBC の準備（1 回だけ、要 sudo）:
@@ -191,9 +193,9 @@ bluetoothctl                        # power on / agent on / default-agent / scan
 
 - スティックいっぱい = `--vx-max` / `--wz-max` / 学習範囲のうち狭い方。中央 12 % は不感帯。
 - 接続・再接続の直後は、許可ボタンを離してスティックを中央に戻した状態を一度見るまで動かない。切断が分かった時点で速度 0（歩容は続き、立ったまま）。
-- **圏外・電池切れはすぐには分からない。** 無操作と区別できないので、カーネルが切断と判断するまで最後の指令が残る。
-  床に下ろす前に、`gamepad` の表示中に許可ボタンとスティックを保ったままパッドの電源を切り、「切断」が出るまでの時間を測る。
-  その間は ssh の端末の q / Space / Ctrl-C か、`--sbus` 併用なら CH5 で止める。
+- 圏外・電池切れ・電源断では、データが 300 ms 途絶えた時点で速度 0 にする。戻ったら許可ボタンを離すところからやり直し。
+  床に下ろす前に、`gamepad` の表示中に許可ボタンとスティックを保ったままパッドの電源を切り、すぐ「切断」が出るのを確かめる。
+  ssh の端末の q / Space / Ctrl-C か、`--sbus` 併用なら CH5 でも止められる。
 
 ### S.BUS プロポで操縦する（`--sbus`、`--gamepad` と併用可）
 

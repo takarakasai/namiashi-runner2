@@ -8,16 +8,17 @@
 //!   速度を出さない。
 //! - 読み取り失敗（切断）で 0 にして、同じパッドが戻るのを待つ。
 //! - スレッドがどう終わっても 0 に戻す（[`ZeroOnDrop`]）。
-//! - evdev は無操作だとイベントが来ない。**「来ない」を切断とは見なさない。** そのため Bluetooth の
-//!   圏外・電池切れは、カーネルがデバイスを消すまで（リンクの監視時間、最長で数十秒になり得る）分からない。
-//!   その間は最後の状態が残るので、ssh の端末（q / Space / Ctrl-C）でも止められるようにしてある。
+//! - evdev は無操作だとイベントが来ないので、本体の「来ない」は切断と見なせない。一方 Bluetooth の電源断・
+//!   圏外では、カーネルがデバイスを消すまで約 20 秒、**許可ボタンが押されたまま残る**（8BitDo Ultimate 2C で実測）。
+//!   そこで hid-nintendo が作る `… (IMU)` デバイス（常に流れ続ける）を心拍に使い、[`HEARTBEAT`] 途絶えたら
+//!   切断として扱う。心拍の無い Bluetooth パッドは操縦に使わせない。
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use evdev::{AbsoluteAxisCode, Device, EventSummary, KeyCode};
+use evdev::{AbsoluteAxisCode, BusType, Device, EventSummary, KeyCode};
 
 use crate::policy::CmdClamp;
 
@@ -25,6 +26,8 @@ use crate::policy::CmdClamp;
 const DEADBAND: f64 = 0.12;
 const POLL: Duration = Duration::from_millis(10);
 const REOPEN: Duration = Duration::from_millis(500);
+/// 心拍がこれだけ途絶えたら切断とみなす（正常時は毎秒 60〜100 回）。
+const HEARTBEAT: Duration = Duration::from_millis(300);
 
 /// Switch モードを標準 HID として見たときの並び（B A Y X L R ZL ZR − ＋ …）からの**推定**。実物で未確認。
 const MAP_SWITCH: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,enable=BTN_TL,quit=BTN_TR2";
@@ -156,12 +159,67 @@ impl Gate {
     }
 }
 
+/// 常にデータが流れるデバイスの最終受信時刻。
+struct Heartbeat {
+    dev: Device,
+    last: Instant,
+}
+
+impl Heartbeat {
+    /// `pad` と同じ固有 ID を持つ `… (IMU)` を探す。
+    fn find(pad: &Device) -> Option<Self> {
+        let (name, uniq) = identity(pad);
+        if uniq.is_empty() {
+            return None;
+        }
+        let want = format!("{name} (IMU)");
+        let (_, dev) = evdev::enumerate().find(|(_, d)| identity(d) == (want.clone(), uniq.clone()))?;
+        dev.set_nonblocking(true).ok()?;
+        Some(Self { dev, last: Instant::now() })
+    }
+
+    /// たまったイベントを読み捨て、1 つでもあれば時刻を更新する。
+    fn drain(&mut self) -> io::Result<bool> {
+        match self.dev.fetch_events() {
+            Ok(ev) => {
+                let any = ev.count() > 0;
+                if any {
+                    self.last = Instant::now();
+                }
+                Ok(any)
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 開いた後に**新しい**データが届くのを待つ。
+    fn wait(&mut self, limit: Duration) -> bool {
+        let t = Instant::now();
+        while t.elapsed() < limit {
+            if self.drain().unwrap_or(false) {
+                return true;
+            }
+            std::thread::sleep(POLL);
+        }
+        false
+    }
+}
+
+fn check_alive(since_last: Duration) -> io::Result<()> {
+    if since_last > HEARTBEAT {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "データが途絶えました"));
+    }
+    Ok(())
+}
+
 trait Source {
     fn poll(&mut self) -> io::Result<Frame>;
 }
 
 pub(crate) struct Pad {
     dev: Device,
+    heartbeat: Option<Heartbeat>,
     map: Map,
     /// 再接続のときに同じパッドだと見分けるための (名前, 固有 ID = Bluetooth の MAC)。
     id: (String, String),
@@ -188,7 +246,7 @@ impl Pad {
             let l: Vec<_> = found.iter().map(|p| p.label.as_str()).collect();
             return Err(format!("ゲームパッドが複数あります。--gamepad-device で選んでください: {}", l.join(" / ")));
         }
-        let pad = found.pop().ok_or(
+        let mut pad = found.pop().ok_or(
             "ゲームパッドが見つかりません（接続・/dev/input の読み取り権限（input グループ）・割り当てを確認。\
              `namiashi-run gamepad` で見えているものを表示します）",
         )?;
@@ -196,13 +254,28 @@ impl Pad {
         if !miss.is_empty() {
             return Err(format!("{} に {} がありません。--gamepad-map で割り当てを直してください", pad.label, miss.join(", ")));
         }
+        let silent = pad.heartbeat.as_mut().is_some_and(|h| !h.wait(Duration::from_secs(1)));
+        match pad.heartbeat {
+            _ if silent => {
+                return Err(format!("{}: つながっていますがデータが届いていません。つなぎ直してください", pad.label))
+            }
+            None if pad.dev.input_id().bus_type() == BusType::BUS_BLUETOOTH => {
+                return Err(format!(
+                    "{}: 切断をすぐ検出するための IMU デバイスが読めません（hid-nintendo の読み込みと input グループを確認）。\
+                     このままでは切断後も約 20 秒動き続けるため、操縦には使えません",
+                    pad.label
+                ))
+            }
+            _ => {}
+        }
         Ok(pad)
     }
 
     fn wrap(path: &str, dev: Device, map: Map) -> Result<Self, String> {
         dev.set_nonblocking(true).map_err(|e| format!("ゲームパッド {path}: {e}"))?;
         let id = identity(&dev);
-        Ok(Self { label: format!("{:?} ({path})", id.0), dev, map, id })
+        let heartbeat = Heartbeat::find(&dev);
+        Ok(Self { label: format!("{:?} ({path})", id.0), dev, heartbeat, map, id })
     }
 
     /// 同じパッドが戻っていれば開き直す（event 番号は変わり得るので名前と固有 ID で探す）。
@@ -211,12 +284,21 @@ impl Pad {
             .into_iter()
             .filter(|(_, d)| identity(d) == *id)
             .filter_map(|(p, d)| Self::wrap(&p, d, map.clone()).ok())
-            .find(|p| p.map.missing(&p.dev).is_empty())
+            .filter(|p| p.map.missing(&p.dev).is_empty())
+            // 電源断の直後はデバイスだけ残っているので、データが来るまで「戻った」としない。
+            .find_map(|mut p| match p.heartbeat.as_mut() {
+                Some(h) => h.wait(HEARTBEAT).then_some(p),
+                None => (p.dev.input_id().bus_type() != BusType::BUS_BLUETOOTH).then_some(p),
+            })
     }
 }
 
 impl Source for Pad {
     fn poll(&mut self) -> io::Result<Frame> {
+        if let Some(h) = self.heartbeat.as_mut() {
+            h.drain()?;
+            check_alive(h.last.elapsed())?;
+        }
         // イベントは「短く押された終了ボタン」を拾うためだけに使い、状態はカーネルに直接聞く
         // （取りこぼし SYN_DROPPED があってもずれない）。
         let mut quit = false;
@@ -369,6 +451,15 @@ pub(crate) fn monitor(args: &[String]) -> Result<(), String> {
         println!("  ⚠ 今の割り当てのうち、このパッドに無いもの: {}", miss.join(", "));
     }
     let mut pad = Pad::wrap(&path, dev, map)?;
+    match pad.heartbeat.as_mut() {
+        Some(h) => {
+            if !h.wait(Duration::from_secs(1)) {
+                return Err("つながっていますがデータが届いていません。つなぎ直してください".into());
+            }
+            println!("  心拍: あり（{} ms 途絶えたら切断扱い）", HEARTBEAT.as_millis());
+        }
+        None => println!("  ⚠ 心拍: なし（Bluetooth では操縦に使えません）"),
+    }
     let mut last = None;
     loop {
         match pad.dev.fetch_events() {
@@ -406,6 +497,12 @@ mod tests {
     }
     fn frame(axes: [f64; 3], enable: bool) -> Frame {
         Frame { axes, enable, quit: false }
+    }
+
+    #[test]
+    fn heartbeat_limit() {
+        assert!(check_alive(Duration::from_millis(100)).is_ok());
+        assert_eq!(check_alive(Duration::from_millis(301)).unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
