@@ -96,6 +96,29 @@ pub(crate) struct Args {
     /// `--contract nrl` の高さ指令つき（T26〜、観測 232）だけ: 胴体の高さの目標 [m]（足先から、学習の範囲 0.12〜0.245
     /// にクランプ）。省略で立位（MODEL.nrl.json の height_cmd.stand）。
     pub height: Option<f64>,
+    /// 目標角の一次の均し（1 = なし）。毎 tick `出力 += smooth·(方策の目標 − 出力)`。
+    /// 指令 0 で残る 1 tick ごとの震え（約 24 Hz）を抑えるため。前回の行動として方策に返すのは均す前の値。
+    pub smooth: f64,
+}
+
+/// `--smooth`。最初の値は立位から始める（切り替わりの段差も均す）。
+pub(crate) struct Smoother {
+    a: f64,
+    y: [f64; 12],
+}
+
+impl Smoother {
+    pub(crate) fn new(a: f64, start: [f64; 12]) -> Self {
+        Self { a, y: start }
+    }
+
+    pub(crate) fn step(&mut self, q: [f64; 12]) -> [f64; 12] {
+        for (y, x) in self.y.iter_mut().zip(q) {
+            // a = 1 は丸め誤差も出さず素通し
+            *y = if self.a >= 1.0 { x } else { *y + self.a * (x - *y) };
+        }
+        self.y
+    }
 }
 
 fn usage() -> String {
@@ -104,6 +127,7 @@ fn usage() -> String {
      \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
      \x20  [--sbus] [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
      \x20  nrl の高さ指令つきだけ: [--height 0.245]\n\
+     \x20  目標角を均す: [--smooth 0.2..1]（1 = なし）\n\
      \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4]"
         .into()
 }
@@ -136,6 +160,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         heading_hold: None,
         heading_hold_turn: false,
         height: None,
+        smooth: 1.0,
     };
     let mut it = args.iter();
     fn val<'a>(it: &mut std::slice::Iter<'a, String>, key: &str) -> Result<&'a str, String> {
@@ -189,6 +214,12 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                 out.heading_hold = Some((kp, ki));
             }
             "--heading-hold-turn" => out.heading_hold_turn = true,
+            "--smooth" => {
+                out.smooth = num(&mut it, "--smooth")?;
+                if !(0.2..=1.0).contains(&out.smooth) {
+                    return Err(format!("--smooth は 0.2〜1（{}）", out.smooth));
+                }
+            }
             "--height" => out.height = Some(num(&mut it, "--height")?),
             "-h" | "--help" => return Err(usage()),
             other => return Err(format!("知らないオプション: {other}\n{}", usage())),
@@ -744,6 +775,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     // ── B: 方策ループ ──
     ctl.reset();
     let mut held = ctl.hold();
+    let mut smooth = Smoother::new(a.smooth, default_isaac);
     let mut faults: u32 = 0;
     let mut status = Instant::now();
     let run_start = Instant::now();
@@ -804,13 +836,13 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 } else if !a.hold {
                     match ctl.tick(&inp, cmd_now) {
                         Ok(q) => {
-                            held = q;
+                            held = smooth.step(q);
                             faults = 0;
                         }
                         Err(e) => {
                             faults += 1;
                             eprintln!("policy: 推論失敗（保持）: {e}\r");
-                            held = ctl.hold();
+                            held = smooth.step(ctl.hold());
                         }
                     }
                 }
@@ -988,5 +1020,28 @@ mod relax_tests {
         unsafe { libc::raise(libc::SIGHUP) };
         std::thread::sleep(Duration::from_millis(200));
         assert!(quit.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod smooth_tests {
+    use super::Smoother;
+
+    #[test]
+    fn smoother_passes_through_and_settles() {
+        let mut s = Smoother::new(1.0, [0.0; 12]);
+        assert_eq!(s.step([0.3; 12]), [0.3; 12]);
+        let mut s = Smoother::new(0.5, [0.0; 12]);
+        assert_eq!(s.step([1.0; 12]), [0.5; 12]);
+        // 1 tick ごとに ±1 と振れる入力は a/(2−a) = 1/3 に縮む
+        let mut y = 0.0;
+        for k in 0..60 {
+            y = s.step([if k % 2 == 0 { 1.0 } else { -1.0 }; 12])[0];
+        }
+        assert!((y.abs() - 1.0 / 3.0).abs() < 1e-6);
+        for _ in 0..60 {
+            s.step([1.0; 12]);
+        }
+        assert!((s.step([1.0; 12])[0] - 1.0).abs() < 1e-9);
     }
 }

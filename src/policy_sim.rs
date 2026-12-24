@@ -180,6 +180,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
 
     ctl.reset();
     let mut held = ctl.hold();
+    let mut smooth = crate::policy::Smoother::new(a.smooth, DEFAULT_ISAAC);
     let start_xy = plant.base_position().map(|p| [p[0], p[1]]).unwrap_or([0.0; 2]);
     // ヨーは毎周期積算する（アンラップ）。最終 rpy の差を ±π に折ると、
     // 半回転を超えた旋回試行の符号が反転して見える（Python 側 sim2sim で
@@ -242,10 +243,10 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         }
         if !a.hold {
             match ctl.tick(&inp, cmd_now) {
-                Ok(q) => held = q,
+                Ok(q) => held = smooth.step(q),
                 Err(e) => {
                     eprintln!("policy-sim: 推論失敗（保持）: {e}\r");
-                    held = ctl.hold();
+                    held = smooth.step(ctl.hold());
                 }
             }
         }
