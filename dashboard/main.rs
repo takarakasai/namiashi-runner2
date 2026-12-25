@@ -264,7 +264,7 @@ fn free_gb(p: &Path) -> Option<f64> {
     }
 }
 
-/// `月 日 時刻 ホスト 名前[pid]: 本文` → `時刻 本文`。10 秒ごとの状態行は除き、最後の 12 行だけ。
+/// `月 日 時刻 ホスト 名前[pid]: 本文` → `時刻 本文`。10 秒ごとの状態行と起動時の細かい情報は除き、最後の 12 行だけ。
 fn log_lines(s: &str) -> Vec<String> {
     let mut v: Vec<String> = s
         .lines()
@@ -272,7 +272,7 @@ fn log_lines(s: &str) -> Vec<String> {
             let (head, body) = l.split_once("]: ")?;
             let body = body.replace(['\r', '\u{1b}'], "");
             let body = body.trim();
-            (!body.is_empty() && !body.starts_with("policy: t=")).then(|| format!("{} {body}", head.split_whitespace().nth(2).unwrap_or("")))
+            (!body.is_empty() && !body.starts_with("policy: t=") && !body.contains(" INFO ")).then(|| format!("{} {body}", head.split_whitespace().nth(2).unwrap_or("")))
         })
         .collect();
     v.split_off(v.len().saturating_sub(12))
@@ -398,6 +398,7 @@ mod tests {
     fn log_drops_the_periodic_status() {
         let s = "Dec 25 12:08:00 host run_policy.sh[2914]: policy: RUNNING\r\n\
                  Dec 25 12:08:10 host run_policy.sh[2914]: \rpolicy: t=  10.0s cmd=(+0.00)\n\
+                 Dec 25 12:08:20 host run_policy.sh[2914]: [2026-12-25T12:08:20.1Z INFO misa_hal::legs] x\n\
                  Dec 25 12:08:26 host systemd[1]: Stopped x\n";
         assert_eq!(log_lines(s), ["12:08:00 policy: RUNNING", "12:08:26 Stopped x"]);
     }
