@@ -92,6 +92,8 @@ pub(crate) struct Args {
     pub delay_substeps: usize,
     /// 毎 tick の指令・実測を CSV に落とす（実機のステップ応答・現物合わせ用）。
     pub record: Option<String>,
+    /// 電源電圧の下限 [V]。割り続けたら伏せて終わる。
+    pub low_voltage: Option<f64>,
     /// 立つ直前に、`prepare` で書いたゲインが残っているか確かめる。
     pub require_prepared: bool,
     /// PI 方位保持（misa-policy-runner `heading::HeadingServo`）。方策の前進時
@@ -132,7 +134,7 @@ impl Smoother {
 
 fn usage() -> String {
     "usage: namiashi-run policy --model policy.onnx [--robot robots/namiashi.toml] [--sim]\n\
-     \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--vx-back-max V] [--vy-max V] [--duration S] [--hold]\n\
+     \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--vx-back-max V] [--low-voltage V] [--vy-max V] [--duration S] [--hold]\n\
      \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
      \x20  [--sbus] [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
      \x20  nrl の高さ指令つきだけ: [--height 0.245]\n\
@@ -169,6 +171,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         delay_substeps: 0,
         record: None,
         require_prepared: false,
+        low_voltage: None,
         heading_hold: None,
         heading_hold_turn: false,
         height: None,
@@ -206,6 +209,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                 }
             }
             "--vx-max" => out.vx_max = Some(num(&mut it, "--vx-max")?),
+            "--low-voltage" => out.low_voltage = Some(num(&mut it, "--low-voltage")?),
             "--vx-back-max" => out.vx_back_max = Some(num(&mut it, "--vx-back-max")?),
             "--vy-max" => out.vy_max = Some(num(&mut it, "--vy-max")?),
             "--duration" => out.duration = Some(num(&mut it, "--duration")?),
@@ -766,6 +770,15 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         plant.disarm()?;
         return Err(format!("胴体が {:.0}° 傾いているので立ちません — 機体を水平に伏せてください", tilt0.to_degrees()));
     }
+    let volts = crate::soft_stop::supply_voltage(&obs);
+    eprintln!("policy: 電源 {}\r", volts.map_or("— V（読めません）".into(), |v| format!("{v:.1} V")));
+    if let Some(lim) = a.low_voltage {
+        let need = lim + crate::soft_stop::STAND_MARGIN_V;
+        if volts.is_none_or(|v| v < need) {
+            plant.disarm()?;
+            return Err(format!("電源電圧が {need:.1} V に足りないか読めないので立ちません。充電してください"));
+        }
+    }
     let start_isaac = inp0.joint_q_isaac;
     let default_isaac = ctl.default_pose_isaac();
 
@@ -866,6 +879,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
 
     // 終了操作・時間切れ・過熱では、踏み替えの途中から下ろすとふらつく。速度 0 が SETTLE_TICKS 続いてから抜ける。
     let mut ending = false;
+    let mut low_v = a.low_voltage.map(crate::soft_stop::LowVoltage::new);
     let mut still: u32 = 0;
     // 端末でなければ（サービスのログ）10 秒に 1 行にする。
     let (status_every, status_end) = if std::io::stderr().is_terminal() { (0.5, "   ") } else { (10.0, "\n") };
@@ -881,6 +895,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         plant.exchange(&cmd, &mut obs)?;
         if let Some((name, t)) = crate::soft_stop::overheated(&obs).filter(|_| !ending) {
             eprintln!("\r\npolicy: {name} が {t:.0} ℃ です。伏せまで下ろして終了します（冷めるまで待ってください）\r");
+            ending = true;
+        }
+        let volts = crate::soft_stop::supply_voltage(&obs);
+        if low_v.as_mut().is_some_and(|w| w.step(volts)) && !ending {
+            eprintln!("\r\npolicy: 電源電圧が {:.1} V です。伏せまで下ろして終了します（充電してください）\r", volts.unwrap_or(f64::NAN));
             ending = true;
         }
         let cmd_user = match op.as_mut().map(Operator::poll) {

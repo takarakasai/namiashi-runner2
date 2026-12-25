@@ -247,6 +247,10 @@ bluetoothctl                        # power on / agent on / default-agent / scan
 
 電源投入だけで待ち受けるサービスは `doc/namiashi-policy.service`。
 
+**バッテリ（LiFePO4 6 直）では `--low-voltage 18.0` を付ける**（1 セル 3.0 V。サービスには入っている）。
+2 秒続けて下回ると足踏みを止めて伏せる。立つには 18.5 V 以上が要る。モータの保護は 16 V より下（`motor_map.md`）。
+伏せた後も SBC と脱力中のモータは電池を使い続けるので、**伏せたら電源を切る。**
+
 ```sh
 scripts/run_policy.sh --gamepad --vx-max 0.2 --vx-back-max 0.1 --vy-max 0 --wz-max 0.5 --smooth 0.5 --heading-hold 2 0.5 --duration 60 --record ~/walk.csv
 scripts/run_policy.sh --sbus    --vx-max 0.2 --vx-back-max 0.1 --vy-max 0 --wz-max 0.5 --smooth 0.5 --heading-hold 2 0.5 --duration 60 --record ~/walk.csv

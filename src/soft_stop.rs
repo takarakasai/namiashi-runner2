@@ -72,6 +72,41 @@ pub(crate) fn overheated(obs: &Observation) -> Option<(String, f64)> {
         .map(|(i, t)| (format!("{} {}", ["FL", "FR", "RL", "RR"][i / 3], ["hip", "thigh", "calf"][i % 3]), t))
 }
 
+/// 低電圧がこの時間続いたら終わる [s]。踏み込みの一瞬の落ち込みでは止めない。
+const LOW_VOLTAGE_SECS: f64 = 2.0;
+/// 立ち始めるには、下限よりこれだけ高い電圧が要る [V]。脱力中の電圧は歩行中より高く出る。
+pub(crate) const STAND_MARGIN_V: f64 = 0.5;
+
+/// モータの電源電圧 [V]。1 軸の読み違いに引かれないよう中央値を取る。1 軸も読めなければ `None`。
+pub(crate) fn supply_voltage(obs: &Observation) -> Option<f64> {
+    let mut v: Vec<f64> =
+        (0..12).filter_map(|i| obs.get(AxisId::new(i as u16))?.health.voltage_v).filter(|v| v.is_finite()).collect();
+    v.sort_by(f64::total_cmp);
+    v.get(v.len() / 2).copied()
+}
+
+/// 電圧が下限を割り続けたかを見る。
+pub(crate) struct LowVoltage {
+    limit: f64,
+    ticks: u32,
+}
+
+impl LowVoltage {
+    pub(crate) fn new(limit: f64) -> Self {
+        Self { limit, ticks: 0 }
+    }
+
+    /// 毎周期呼ぶ。下限未満が [`LOW_VOLTAGE_SECS`] 続いたら真。読めない周期は数えも戻しもしない。
+    pub(crate) fn step(&mut self, v: Option<f64>) -> bool {
+        match v {
+            Some(v) if v < self.limit => self.ticks += 1,
+            Some(_) => self.ticks = 0,
+            None => {}
+        }
+        f64::from(self.ticks) * CONTROL_DT >= LOW_VOLTAGE_SECS
+    }
+}
+
 /// 今の姿勢から `prone` へ下ろす。`cancel` が真になるか、傾きが中断の角度を超えたら途中で `false` を返す。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lower(
@@ -285,6 +320,17 @@ mod tests {
         eprintln!("  寄せ {tuck} μ {mu} 股 {:.1?}°", [0, 1, 2, 3].map(|j| q[j].to_degrees()));
         let err = (0..4).map(|j| (q[j] - DEFAULT_ISAAC[j]).abs()).fold(0.0, f64::max);
         (err, plant.base_position().unwrap()[2], tilt)
+    }
+
+    #[test]
+    fn low_voltage_needs_a_sustained_drop() {
+        let mut w = LowVoltage::new(18.0);
+        let mut run = |v, n| (0..n).any(|_| w.step(v));
+        assert!(!run(Some(17.0), 99), "2 s 未満の落ち込みでは止めない");
+        assert!(!run(Some(18.5), 1));
+        assert!(!run(Some(17.0), 60));
+        assert!(!run(None, 500), "読めないだけでは止めない");
+        assert!(run(Some(17.0), 40));
     }
 
     #[test]
