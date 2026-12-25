@@ -241,7 +241,7 @@ bluetoothctl                        # power on / agent on / default-agent / scan
 - **ゲイン**: モータの RAM にしか無く、電源を切ると硬い既定値（速度 40/14）に戻る。12 軸に書いて読み直す。
 - **原点**: 速度ゲインが既定なら電源が入れ直されたとみなし、ロータの絶対角と `robots/namiashi_lw1.encoder_zero.txt` から
   今の関節角を出して原点にする。伏せ姿勢から股・腿 6°、膝 5°、胴体の傾き 4° を超えていたら立たない。`calib clear-multiturn` は不要。
-  結果は `robots/namiashi_lw1.run.toml`（追跡しない）。**`calib` や `pose_web` もこちらを `--robot` に渡す。**
+  結果は `robots/namiashi_lw1.run.toml`（追跡しない）。**`calib` などにもこちらを `--robot` で渡す。** 姿勢の画面は `scripts/pose_view.sh`（伏せ姿勢とのずれも出る）。
 - 脚が 1 回転（股・腿で 36°）ずれた姿勢は絶対角だけでは見分けられない。**左右の脚を開いた伏せ姿勢で電源を入れる。**
 
 電源投入だけで待ち受けるサービスは `doc/namiashi-policy.service`。

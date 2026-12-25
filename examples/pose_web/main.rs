@@ -1,6 +1,7 @@
 //! 実機の姿勢をブラウザで見る（**読み取り専用。モータへの指令は一切送らない**）。
 //!
 //! `cargo run --release --example pose_web -- --robot robots/namiashi_lw1.toml --desc DIR [--port 8091] [--csv F]`
+//! `--prone P` はプロファイル P の zero_pose_rad を伏せ姿勢として、今の姿勢とのずれも出す。ふだんは `scripts/pose_view.sh` で起動する。
 //! `--demo` は実機に触れず合成データを流す。`--desc` は namiashi_description（LW1 のある版）。
 //!
 //! 関節角は `namiashi-run legs` と同じ `LegArray`（既定の `JointMode::Idle` = 状態読みだけ）、
@@ -90,11 +91,12 @@ struct Opt {
     desc: PathBuf,
     port: u16,
     csv: Option<String>,
+    prone: Option<String>,
     demo: bool,
 }
 
 fn opts() -> Result<Opt, String> {
-    let mut o = Opt { robot: "robots/namiashi_lw1.toml".into(), desc: PathBuf::new(), port: 8091, csv: None, demo: false };
+    let mut o = Opt { robot: "robots/namiashi_lw1.toml".into(), desc: PathBuf::new(), port: 8091, csv: None, prone: None, demo: false };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         if a == "--demo" {
@@ -107,6 +109,7 @@ fn opts() -> Result<Opt, String> {
             "--desc" => o.desc = v.into(),
             "--port" => o.port = v.parse().map_err(|e| format!("--port: {e}"))?,
             "--csv" => o.csv = Some(v),
+            "--prone" => o.prone = Some(v),
             _ => return Err(format!("知らない引数 {a}")),
         }
     }
@@ -127,6 +130,15 @@ fn main() {
 fn run() -> Result<(), String> {
     let o = opts()?;
     let cfg = AppConfig::load(&o.robot)?;
+    let prone: Option<Vec<Vec<f64>>> = match &o.prone {
+        Some(p) => {
+            let c = AppConfig::load(p)?;
+            let s = c.hardware.serial().map_err(|e| e.to_string())?;
+            let leg = |l: &str| s.legs.bus.iter().find(|b| b.leg == l).map(|b| b.motors.iter().map(|m| m.zero_pose_rad).collect());
+            Some(LEGS.iter().map(|l| leg(l)).collect::<Option<_>>().ok_or(format!("{p}: 脚が 4 本ありません"))?)
+        }
+        None => None,
+    };
     let listener = TcpListener::bind(("0.0.0.0", o.port)).map_err(|e| format!("port {}: {e}", o.port))?;
     let latest = Arc::new(Mutex::new(String::from("{}")));
     let (l2, desc) = (latest.clone(), o.desc.clone());
@@ -215,6 +227,8 @@ fn run() -> Result<(), String> {
             let _ = writeln!(f, ",{}", u8::from(all && v["imu_ok"] == true));
             let _ = f.flush();
         }
+        let mut v = v;
+        v["prone"] = serde_json::json!(prone);
         *latest.lock().unwrap() = v.to_string();
     }
 }

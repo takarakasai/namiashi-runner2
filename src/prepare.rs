@@ -8,6 +8,8 @@
 //! 電源が入れ直されたかは**速度ゲイン**で見分ける。RAM に書いた値は電源で既定（40/14）に戻る。
 //! ゲインは最後に書くので、途中で落ちたら支度は済んでいない扱いになる。
 //!
+//! `--view F` は支度をせず、今の状態で正しい角度が出る表示用のプロファイルだけを書く（`scripts/pose_view.sh`）。
+//!
 //! 結果は、実際の原点姿勢を入れたプロファイル（`--out`）として書く。以後のコマンドはそれを `--robot` で使う。
 
 use misa_runner::misa_hal::ch348::PortMap;
@@ -173,7 +175,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     // 速度 Kp の上限を既定（40）より下にして、書いた後の値が既定と紛れないようにする。
     let (pos, ht, calf) = (num("--pos", 20, 50)?, num("--hip-thigh-speed", 3, 39)?, num("--calf-speed", 3, 39)?);
     let zero = load_zero(&get("--encoder-zero")?)?;
-    let dry = args.iter().any(|a| a == "--dry-run");
+    let view = args.iter().any(|a| a == "--view").then(|| get("--view")).transpose()?;
 
     let cfg = AppConfig::load(&robot)?;
     let hw = cfg.hardware.serial().map_err(|e| e.to_string())?;
@@ -188,12 +190,23 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     std::thread::sleep(CLEAR_WAIT);
     let pids = wait12(&buses, READ_LIMIT, LegBus::pids)?;
     let st = state(&pids, std::path::Path::new(&out).exists())?;
-    if st == State::Fresh || dry {
+    if let (State::Ready, Some(v)) = (&st, &view) {
+        println!("支度は済んでいます");
+        return std::fs::copy(&out, v).map(|_| ()).map_err(|e| format!("{v}: {e}"));
+    }
+    if st == State::Fresh {
         let enc = read_encoder(&buses)?;
         let off = offsets(&enc, &zero, &ax.gear, &ax.sign);
         println!("状態 {st:?}。伏せ姿勢とのずれ [°]（股 腿 膝）:");
         for (l, n) in LEGS.iter().enumerate() {
             println!("  {n} {:+6.1} {:+6.1} {:+6.1}", off[l * 3], off[l * 3 + 1], off[l * 3 + 2]);
+        }
+        let pose: [f64; 12] = core::array::from_fn(|i| ax.zero_pose[i] + off[i].to_radians());
+        let text = std::fs::read_to_string(&robot).map_err(|e| format!("{robot}: {e}"))?;
+        if let Some(v) = &view {
+            // 原点を合わせる前なので、多回転カウンタの今の値とのずれを原点側で吸収する。
+            let raw = wait12(&buses, READ_LIMIT, |b| b.state().map(|s| s.ok.then_some(s.position_rad)))?;
+            return write_file(v, &with_zero_pose(&text, &core::array::from_fn(|i| ax.zero_pose[i] + pose[i] - raw[i]))?);
         }
         let bad = off_prone(&off);
         if !bad.is_empty() {
@@ -208,11 +221,6 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 rpy[1].to_degrees()
             ));
         }
-        if dry {
-            return Ok(());
-        }
-        let pose = core::array::from_fn(|i| ax.zero_pose[i] + off[i].to_radians());
-        let text = std::fs::read_to_string(&robot).map_err(|e| format!("{robot}: {e}"))?;
         write_file(&out, &with_zero_pose(&text, &pose)?)?;
         let back = axes(&AppConfig::load(&out)?)?.zero_pose;
         if (0..12).any(|i| (back[i] - pose[i]).abs() > 1e-9) {
