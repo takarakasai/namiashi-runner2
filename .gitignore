@@ -10,3 +10,7 @@
 # **/target/ が既に無視している）
 sim/tests/fixtures/namiashi/usd/
 __pycache__/
+
+# prepare が電源投入ごとに書く。
+/robots/*.run.toml
+/robots/*.run.toml.tmp

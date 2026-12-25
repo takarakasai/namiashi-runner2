@@ -1,0 +1,20 @@
+# 状態を一覧で見る Web 画面（http://機体:8080/）。機体には触れず、指令も出さない。止めても歩行に影響しない。
+#   sudo cp doc/namiashi-dashboard.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now namiashi-dashboard
+# 認証は無い。信頼できる LAN の中だけで使う。
+[Unit]
+Description=namiashi status dashboard
+After=network.target
+
+[Service]
+Type=simple
+User=takara
+WorkingDirectory=/home/takara/work/namiashi-runner2
+ExecStart=/home/takara/work/namiashi-runner2/target/release/namiashi-dashboard --port 8080
+# 歩行の制御を優先する。
+Nice=10
+MemoryMax=300M
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

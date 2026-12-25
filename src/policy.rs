@@ -14,13 +14,13 @@
 //!
 //! 立ち上げは misa-runner の `run` と同じ手順（`runner::start_serial`:
 //! IMU・マルチターン原点・12 軸の初回読み出し・電源投入後 1 回の原点張り直し）
-//! を通してから、実測姿勢 → 立位へ 2 s でランプし、方策に渡す。
+//! を通してから、股を寄せて（1 s）立ち（2 s）、方策に渡す。
 //!
-//! 安全: 傾き 45° で即脱力、観測の欠損・推論失敗が連続したら中断、
-//! 終了時は立位へ 1 s で戻してから脱力。**初回はベンチで脚を浮かせて**、
+//! 安全: 傾き 45°・観測の欠損や推論失敗の連続・CH5 の脱力では、ブレーキで沈めてから脱力。
+//! モータが 70 ℃ になったら通常の終了に入る。通常の終了は立位 → 伏せと下ろしてから脱力（`soft_stop`）。**初回はベンチで脚を浮かせて**、
 //! 内蔵ループの応答を確認してから床に下ろす（doc/ の立ち上げ手順）。
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,16 +31,21 @@ use misa_policy_runner::namiashi::{
 };
 use misa_policy_runner::OnnxPolicy;
 use misa_runner::misa_core::{AxisCommand, AxisId, Command, ControlMode, Observation, Plant};
+use misa_runner::misa_hal::legs::BusRequest;
 use misa_runner::misa_hal::ch348::PortMap;
 use misa_runner::runner::{start_serial, RunOptions};
 use misa_runner::AppConfig;
 
+use crate::operator::{Action, Operator};
+
 /// 推論と指令の周期（学習時の decimation 4 × 5 ms）。
 pub(crate) const CONTROL_DT: f64 = 0.02;
-/// 実測姿勢 → 立位のランプ [s]。
-const RAMP_SECS: f64 = 2.0;
-/// 傾きの即時脱力 [rad]。
-const TILT_ABORT_RAD: f64 = 45.0_f64.to_radians();
+/// これより傾いていたら立ち始めない（転倒停止の後に、転んだまま立とうとしない）。
+const STAND_TILT_RAD: f64 = 15.0_f64.to_radians();
+/// 傾きの中断 [rad]。速度 0 のブレーキで沈めてから脱力する。
+pub(crate) const TILT_ABORT_RAD: f64 = 45.0_f64.to_radians();
+/// 終了の前に、速度 0 の方策で足踏みを止めて揺れを収める周期数（1.5 s）。
+const SETTLE_TICKS: u32 = 75;
 /// 観測欠損・推論失敗がこれだけ連続したら中断。
 const MAX_CONSECUTIVE_FAULTS: u32 = 10;
 /// 運用の既定 |wz| 上限（契約世代ごと）。
@@ -61,9 +66,21 @@ pub(crate) struct Args {
     pub robot: String,
     pub sim: bool,
     pub keyboard: bool,
+    /// ゲームパッド操縦（src/gamepad.rs）。デバイス（パスか名前の一部、省略で自動）と割り当て。
+    pub gamepad: bool,
+    /// S.BUS プロポで操縦する（`--gamepad` と併用可、調停は src/operator.rs）。実機だけ。
+    pub sbus: bool,
+    pub gamepad_device: Option<String>,
+    pub gamepad_map: crate::gamepad::Map,
     pub cmd0: [f64; 3],
     pub wz_max: f64,
     pub vx_max: Option<f64>,
+    /// 後退だけの上限（正の値）。`vx_max` より狭いときだけ効く。
+    pub vx_back_max: Option<f64>,
+    /// 左右移動の上限 [m/s]（`--vy-max`）。省略時は学習範囲まで。
+    pub vy_max: Option<f64>,
+    /// 左右の指令が変わる速さの上限 [m/s²]（`--vy-rate`）。急な停止・切り返しで横に揺れるのを抑える。省略時はなし。
+    pub vy_rate: Option<f64>,
     pub duration: Option<f64>,
     pub hold: bool,
     pub viz: bool,
@@ -77,6 +94,12 @@ pub(crate) struct Args {
     pub delay_substeps: usize,
     /// 毎 tick の指令・実測を CSV に落とす（実機のステップ応答・現物合わせ用）。
     pub record: Option<String>,
+    /// 状態の書き出し先（`namiashi-dashboard` が読む）。
+    pub telemetry: Option<String>,
+    /// 電源電圧の下限 [V]。割り続けたら伏せて終わる。
+    pub low_voltage: Option<f64>,
+    /// 立つ直前に、`prepare` で書いたゲインが残っているか確かめる。
+    pub require_prepared: bool,
     /// PI 方位保持（misa-policy-runner `heading::HeadingServo`）。方策の前進時
     /// ヨー偏り（v24 系で −0.04〜−0.08 rad/s、報酬では消えなかった）を IMU
     /// ヨーで閉じる。`--heading-hold KP KI`（Go2 実績 2 0.5）。
@@ -88,13 +111,40 @@ pub(crate) struct Args {
     /// `--contract nrl` の高さ指令つき（T26〜、観測 232）だけ: 胴体の高さの目標 [m]（足先から、学習の範囲 0.12〜0.245
     /// にクランプ）。省略で立位（MODEL.nrl.json の height_cmd.stand）。
     pub height: Option<f64>,
+    /// プロポの高さのスティックをいっぱいに下げたときの高さ [m]。省略で高さは固定。
+    pub height_min: Option<f64>,
+    /// 目標角の一次の均し（1 = なし）。毎 tick `出力 += smooth·(方策の目標 − 出力)`。
+    /// 指令 0 で残る 1 tick ごとの震え（約 24 Hz）を抑えるため。前回の行動として方策に返すのは均す前の値。
+    pub smooth: f64,
+}
+
+/// `--smooth`。最初の値は立位から始める（切り替わりの段差も均す）。
+pub(crate) struct Smoother {
+    a: f64,
+    y: [f64; 12],
+}
+
+impl Smoother {
+    pub(crate) fn new(a: f64, start: [f64; 12]) -> Self {
+        Self { a, y: start }
+    }
+
+    pub(crate) fn step(&mut self, q: [f64; 12]) -> [f64; 12] {
+        for (y, x) in self.y.iter_mut().zip(q) {
+            // a = 1 は丸め誤差も出さず素通し
+            *y = if self.a >= 1.0 { x } else { *y + self.a * (x - *y) };
+        }
+        self.y
+    }
 }
 
 fn usage() -> String {
     "usage: namiashi-run policy --model policy.onnx [--robot robots/namiashi.toml] [--sim]\n\
-     \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--duration S] [--hold]\n\
-     \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
-     \x20  nrl の高さ指令つきだけ: [--height 0.245]\n\
+     \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--vx-back-max V] [--low-voltage V] [--vy-max V] [--vy-rate A] [--duration S] [--hold]\n\
+     \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--telemetry /dev/shm/F] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
+     \x20  [--sbus] [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
+     \x20  nrl の高さ指令つきだけ: [--height 0.245] [--height-min 0.16]（プロポの CH3・パッドの h 軸を下げるとここまで低くなる）\n\
+     \x20  目標角を均す: [--smooth 0.2..1]（1 = なし）\n\
      \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4]"
         .into()
 }
@@ -106,9 +156,16 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         robot: "robots/namiashi.toml".into(),
         sim: false,
         keyboard: false,
+        gamepad: false,
+        sbus: false,
+        gamepad_device: None,
+        gamepad_map: crate::gamepad::Map::parse("switch")?,
         cmd0: [0.0; 3],
         wz_max: f64::NAN, // 契約確定後に埋める
         vx_max: None,
+        vx_back_max: None,
+        vy_max: None,
+        vy_rate: None,
         duration: None,
         hold: false,
         viz: false,
@@ -120,9 +177,14 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         friction: None,
         delay_substeps: 0,
         record: None,
+        telemetry: None,
+        require_prepared: false,
+        low_voltage: None,
         heading_hold: None,
         heading_hold_turn: false,
         height: None,
+        height_min: None,
+        smooth: 1.0,
     };
     let mut it = args.iter();
     fn val<'a>(it: &mut std::slice::Iter<'a, String>, key: &str) -> Result<&'a str, String> {
@@ -137,6 +199,10 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
             "--robot" => out.robot = val(&mut it, "--robot")?.to_string(),
             "--sim" => out.sim = true,
             "--keys" | "--keyboard" => out.keyboard = true,
+            "--gamepad" => out.gamepad = true,
+            "--sbus" => out.sbus = true,
+            "--gamepad-device" => out.gamepad_device = Some(val(&mut it, "--gamepad-device")?.to_string()),
+            "--gamepad-map" => out.gamepad_map = crate::gamepad::Map::parse(val(&mut it, "--gamepad-map")?)?,
             "--vx" => out.cmd0[0] = num(&mut it, "--vx")?,
             "--vy" => out.cmd0[1] = num(&mut it, "--vy")?,
             "--wz" => out.cmd0[2] = num(&mut it, "--wz")?,
@@ -152,6 +218,16 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                 }
             }
             "--vx-max" => out.vx_max = Some(num(&mut it, "--vx-max")?),
+            "--low-voltage" => out.low_voltage = Some(num(&mut it, "--low-voltage")?),
+            "--vx-back-max" => out.vx_back_max = Some(num(&mut it, "--vx-back-max")?),
+            "--vy-max" => out.vy_max = Some(num(&mut it, "--vy-max")?),
+            "--vy-rate" => {
+                let r = num(&mut it, "--vy-rate")?;
+                if !(r.is_finite() && r > 0.0) {
+                    return Err(format!("--vy-rate は正の値（{r}）"));
+                }
+                out.vy_rate = Some(r);
+            }
             "--duration" => out.duration = Some(num(&mut it, "--duration")?),
             "--hold" => out.hold = true,
             "--viz" => out.viz = true,
@@ -162,6 +238,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
             "--kv" => out.kv = num(&mut it, "--kv")?,
             "--friction" => out.friction = Some(num(&mut it, "--friction")?),
             "--delay" => out.delay_substeps = num(&mut it, "--delay")? as usize,
+            "--require-prepared" => out.require_prepared = true,
+            "--telemetry" => out.telemetry = Some(val(&mut it, "--telemetry")?.to_string()),
             "--record" => out.record = Some(val(&mut it, "--record")?.to_string()),
             "--heading-hold" => {
                 let kp = num(&mut it, "--heading-hold KP")?;
@@ -172,6 +250,13 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                 out.heading_hold = Some((kp, ki));
             }
             "--heading-hold-turn" => out.heading_hold_turn = true,
+            "--smooth" => {
+                out.smooth = num(&mut it, "--smooth")?;
+                if !(0.2..=1.0).contains(&out.smooth) {
+                    return Err(format!("--smooth は 0.2〜1（{}）", out.smooth));
+                }
+            }
+            "--height-min" => out.height_min = Some(num(&mut it, "--height-min")?),
             "--height" => out.height = Some(num(&mut it, "--height")?),
             "-h" | "--help" => return Err(usage()),
             other => return Err(format!("知らないオプション: {other}\n{}", usage())),
@@ -180,7 +265,19 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
     if out.model.is_empty() {
         return Err(format!("--model が要ります\n{}", usage()));
     }
-    if out.height.is_some() && out.contract != Contract::Nrl {
+    if (out.gamepad || out.sbus) && (out.keyboard || out.cmd0 != [0.0; 3]) {
+        return Err("--gamepad / --sbus は --keys・--vx / --vy / --wz と一緒に使えません".into());
+    }
+    if out.sbus && out.sim {
+        return Err("--sbus は実機だけです（受信機は機体の CH348 基板の先にある）。--sim では --gamepad か --keys を使ってください".into());
+    }
+    if !out.gamepad && out.gamepad_device.is_some() {
+        return Err("--gamepad-device には --gamepad も要ります".into());
+    }
+    if out.height_min.is_some() && (out.sim || !(out.sbus || out.gamepad)) {
+        return Err("--height-min は実機の --sbus（CH3）か --gamepad（h 軸）で使います".into());
+    }
+    if (out.height.is_some() || out.height_min.is_some()) && out.contract != Contract::Nrl {
         return Err("--height は --contract nrl（高さ指令つきの方策）だけです".into());
     }
     if out.wz_max.is_nan() {
@@ -195,7 +292,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
 }
 
 /// `--record`: 1 tick 1 行の CSV。列は t, cmd(3), q_des(12, Isaac 型順),
-/// q(12), dq(12), rpy(3), gyro(3), tau(12), temp(12), vbus, fault。実機の内蔵位置ループの応答（指令 → 実測の
+/// q(12), dq(12), rpy(3), gyro(3), tau(12), temp(12), vbus, fault, cmd_h。実機の内蔵位置ループの応答（指令 → 実測の
 /// 遅れ・追従幅）と、熱・電力（トルク・モータ温度・電源電圧）を後から当てはめるための生データ。
 /// tau・temp・vbus はドライバが返すときだけ入り、返さなければ空欄。vbus は読めた軸の平均、
 /// fault は 12 軸の異常ビットの OR。書けなければ止めずに警告。
@@ -220,7 +317,7 @@ impl Recorder {
                 head.push_str(&format!(",{pre}{i}"));
             }
         }
-        head.push_str(",vbus,fault\n");
+        head.push_str(",vbus,fault,cmd_h\n");
         w.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
         Ok(Self { w, n: 0 })
     }
@@ -233,6 +330,7 @@ impl Recorder {
         inp: &NamiashiObsInput,
         rpy: [f64; 3],
         obs: &Observation,
+        height: Option<f64>,
     ) {
         let mut line = format!("{t:.3},{:.4},{:.4},{:.4}", cmd[0], cmd[1], cmd[2]);
         for v in q_des.iter().chain(inp.joint_q_isaac.iter()).chain(inp.joint_dq_isaac.iter()) {
@@ -252,7 +350,10 @@ impl Recorder {
             Some(x) => line.push_str(&format!(",{x:.3}")),
             None => line.push(','),
         }
-        line.push_str(&format!(",{fault}"));
+        line.push_str(&format!(",{fault},"));
+        if let Some(h) = height {
+            line.push_str(&format!("{h:.4}"));
+        }
         line.push('\n');
         if self.w.write_all(line.as_bytes()).is_ok() {
             self.n += 1;
@@ -289,7 +390,7 @@ pub(crate) type CmdClamp = Arc<dyn Fn([f64; 3]) -> [f64; 3] + Send + Sync>;
 
 pub(crate) fn cmd_clamp(a: &Args, ctl: &Controller) -> CmdClamp {
     let wz_max = a.wz_max.abs();
-    let vx_max = a.vx_max;
+    let (vx_max, vx_back_max, vy_max) = (a.vx_max, a.vx_back_max, a.vy_max);
     let nrl = match ctl {
         Controller::Nrl(n) => Some(n.c.clone()),
         Controller::Ref(_) => None,
@@ -302,6 +403,12 @@ pub(crate) fn cmd_clamp(a: &Args, ctl: &Controller) -> CmdClamp {
         if let Some(m) = vx_max {
             c[0] = c[0].clamp(-m.abs(), m.abs());
         }
+        if let Some(m) = vx_back_max {
+            c[0] = c[0].max(-m.abs());
+        }
+        if let Some(m) = vy_max {
+            c[1] = c[1].clamp(-m.abs(), m.abs());
+        }
         c[2] = c[2].clamp(-wz_max, wz_max);
         c
     })
@@ -310,7 +417,36 @@ pub(crate) fn cmd_clamp(a: &Args, ctl: &Controller) -> CmdClamp {
 const STEP_V: f64 = 0.05;
 const STEP_WZ: f64 = 0.05;
 
+/// `--sbus` と一緒なら、パッドは後からつながってもよい。パッドだけなら無ければ Err。
+pub(crate) fn open_gamepad(a: &Args) -> Result<Option<crate::gamepad::PadStart>, String> {
+    if !a.gamepad {
+        return Ok(None);
+    }
+    let (want, map) = (a.gamepad_device.clone(), a.gamepad_map.clone());
+    let pad = match crate::gamepad::Pad::open(want.as_deref(), map.clone()) {
+        Err(e) if !a.sbus => return Err(e),
+        r => r.ok(),
+    };
+    Ok(Some(crate::gamepad::PadStart { pad, want, map }))
+}
+
 /// WASD テレオペ（別スレッド、crossterm の raw モード）。
+/// 大文字（Shift / Caps Lock）と全角を小文字の半角にそろえる。`q`（終了）が黙って無視されないように。
+fn normalize_key(code: crossterm::event::KeyCode) -> crossterm::event::KeyCode {
+    use crossterm::event::KeyCode;
+    match code {
+        KeyCode::Char(c) => {
+            let half = match c {
+                '\u{3000}' => ' ',
+                '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+                _ => c,
+            };
+            KeyCode::Char(half.to_ascii_lowercase())
+        }
+        other => other,
+    }
+}
+
 pub(crate) fn spawn_keyboard(
     cmd: Arc<Mutex<[f64; 3]>>,
     quit: Arc<AtomicBool>,
@@ -336,7 +472,7 @@ pub(crate) fn spawn_keyboard(
             if let Ok(true) = event::poll(Duration::from_millis(100)) {
                 if let Ok(Event::Key(k)) = event::read() {
                     let mut c = cmd.lock().unwrap();
-                    match k.code {
+                    match normalize_key(k.code) {
                         KeyCode::Char('w') | KeyCode::Up => c[0] += STEP_V,
                         KeyCode::Char('s') | KeyCode::Down => c[0] -= STEP_V,
                         KeyCode::Char('a') | KeyCode::Left => c[2] += STEP_WZ,
@@ -352,7 +488,9 @@ pub(crate) fn spawn_keyboard(
                             quit.store(true, Ordering::Relaxed);
                             break;
                         }
-                        _ => {}
+                        other => {
+                            eprint!("\r\npolicy: このキーは使いません: {other:?}（日本語入力はオフに）\r\n");
+                        }
                     }
                     *c = clamp(*c);
                     eprint!("\rpolicy: cmd=({:+.2},{:+.2},{:+.2})      ", c[0], c[1], c[2]);
@@ -446,6 +584,14 @@ impl Controller {
         }
     }
 
+    /// 高さの指令（高さ指令つきの方策だけ）。
+    pub(crate) fn height(&self) -> Option<f64> {
+        match self {
+            Controller::Ref(_) => None,
+            Controller::Nrl(c) => c.height(),
+        }
+    }
+
     /// 状態表示の追記（nrl: ランプ後の指令と歩容の位相）。
     pub(crate) fn status(&self) -> String {
         match self {
@@ -464,6 +610,29 @@ impl Controller {
             Controller::Nrl(c) => c.tick(inp, cmd),
         }
     }
+}
+
+/// 高さのスティックで目標の高さが動く速さ [m/s]。
+const HEIGHT_RATE_M_S: f64 = 0.1;
+
+/// 高さのスティック → 高さの目標。中立から上は `top`、下げるほど `min` へ。
+struct HeightStick {
+    top: f64,
+    min: f64,
+    now: f64,
+}
+
+impl HeightStick {
+    fn step(&mut self, stick: f64, dt: f64) -> f64 {
+        let goal = self.top + stick.clamp(-1.0, 0.0) * (self.top - self.min);
+        self.now += (goal - self.now).clamp(-HEIGHT_RATE_M_S * dt, HEIGHT_RATE_M_S * dt);
+        self.now
+    }
+}
+
+/// `now` を `goal` へ、1 tick に `rate·dt` まで近づける。
+pub(crate) fn slew(now: f64, goal: f64, rate: f64, dt: f64) -> f64 {
+    now + (goal - now).clamp(-rate * dt, rate * dt)
 }
 
 impl Contract {
@@ -519,6 +688,67 @@ pub(crate) fn load_controller(a: &Args) -> Result<Controller, String> {
     Ok(ctl)
 }
 
+/// 脱力の要求が全部の軸に届くまで待つ時間（1 回ぶん。2 回送る）。
+const DISARM_SETTLE: Duration = Duration::from_millis(100);
+
+/// **どの経路で抜けても脱力を届けてから Plant を畳む。**
+///
+/// `disarm` はバススレッドへの要求をキューに積むだけで、直後に Plant を drop するとスレッドが先に止まり、
+/// Disable が届かない軸が残る（2026-12-24 の実機: `--hold` の終了後に RL の thigh / calf が保持したまま
+/// 残った）。`run` は送ってから 100 ms 待つ。ここでは `?` での早期復帰と panic も含めて Drop で必ず通す。
+struct Relaxing<P: Plant> {
+    plant: P,
+    quit: Arc<AtomicBool>,
+}
+
+impl<P: Plant> std::ops::Deref for Relaxing<P> {
+    type Target = P;
+    fn deref(&self) -> &P {
+        &self.plant
+    }
+}
+
+impl<P: Plant> std::ops::DerefMut for Relaxing<P> {
+    fn deref_mut(&mut self) -> &mut P {
+        &mut self.plant
+    }
+}
+
+impl<P: Plant> Drop for Relaxing<P> {
+    /// 端末が切れていると `eprintln!` は panic するので、ここでは何も表示しない。
+    fn drop(&mut self) {
+        // キー入力のスレッドにも知らせる（端末の raw モードを戻させる）。
+        self.quit.store(true, Ordering::Relaxed);
+        for _ in 0..2 {
+            let _ = self.plant.disarm();
+            std::thread::sleep(DISARM_SETTLE);
+        }
+    }
+}
+
+static SIGNALED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    SIGNALED.store(true, Ordering::Relaxed);
+}
+
+/// Ctrl-C・kill・SSH の切断（SIGHUP）でも、既定の「即終了 = モータは保持のまま」にせず終了操作として扱う。
+fn quit_on_signal(quit: Arc<AtomicBool>) {
+    let h = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: ハンドラは atomic への store だけ（async-signal-safe）。
+    unsafe {
+        for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::signal(s, h);
+        }
+    }
+    std::thread::spawn(move || {
+        while !SIGNALED.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        quit.store(true, Ordering::Relaxed);
+    });
+}
+
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let a = parse(args)?;
     if a.sim {
@@ -528,6 +758,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         return Err("このビルドには sim が入っていません（--features sim で有効化。MUJOCO_DYNAMIC_LINK_DIR も要る）".into());
     }
 
+    // 実機に触れる前に開く（見つからなければここで止まる）。
+    let pad = open_gamepad(&a)?;
     let mut ctl = load_controller(&a)?;
     let cfg = AppConfig::load(&a.robot)?;
     log::info!("ロボット {} のプロファイル {} を読みました", cfg.name, a.robot);
@@ -535,16 +767,75 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     // ── 接続と立ち上げ（misa-runner の run と同じ手順）──
     let map = PortMap::discover().map_err(|e| e.to_string())?;
     let plant = misa_runner::plant::SerialPlant::connect_with(&cfg, &map)?;
-    let pilot = misa_runner::pilot::SbusPilot::connect_with(&cfg, &map, true)?;
     let opts = RunOptions {
-        allow_no_sbus: true,
+        // パッドでも始められるなら、送信機が無くても待ち受けに入る（立つ操作は wait_stand が見る）。
+        allow_no_sbus: !a.sbus || a.gamepad,
         ..RunOptions::default()
     };
-    let mut plant = start_serial(&cfg, &opts, plant, &pilot)?;
+    let (plant, sbus, _pilot) = if a.sbus {
+        let mut s = crate::operator::Sbus::connect(&cfg, &map)?;
+        // start_serial も CH5 を見るが、フェイルセーフ中の保持値でも通るので先にリンクごと確かめる
+        // （この後で原点の張り直しが走り得る）。
+        if !a.gamepad || cfg.control.zero_multiturn_on_boot {
+            s.wait_relax();
+        }
+        (start_serial(&cfg, &opts, plant, &s.pilot)?, Some(s), None)
+    } else {
+        let pilot = misa_runner::pilot::SbusPilot::connect_with(&cfg, &map, true)?;
+        (start_serial(&cfg, &opts, plant, &pilot)?, None, Some(pilot))
+    };
     let n = plant.axes().len();
     let max_speed = cfg.hardware.default_max_speed_rad_s();
     let mut obs = Observation::empty(n, 4);
     let mut cmd = Command::idle(n);
+
+    let clamp = cmd_clamp(&a, &ctl);
+    let quit = Arc::new(AtomicBool::new(false));
+    quit_on_signal(quit.clone());
+    let mut gear = [[1.0; 3]; 4];
+    if let Ok(s) = cfg.hardware.serial() {
+        for (g, name) in gear.iter_mut().zip(["FL", "FR", "RL", "RR"]) {
+            for b in s.legs.bus.iter().filter(|b| b.leg == name) {
+                for (g, m) in g.iter_mut().zip(&b.motors) {
+                    *g = m.gear_ratio_or(s.legs.gear_ratio);
+                }
+            }
+        }
+    }
+    let tele = crate::telemetry::Telemetry::start(a.telemetry.as_deref(), gear, a.low_voltage);
+    tele.phase("wait");
+    let mut plant = Relaxing { plant: crate::telemetry::Telling { plant, tele }, quit: quit.clone() };
+    let mut op = (pad.is_some() || sbus.is_some())
+        .then(|| Operator::start(pad, sbus, quit.clone(), clamp.clone()));
+    if let Some(o) = op.as_mut() {
+        let seen = |link| {
+            plant.tele.drive(crate::telemetry::Drive { link, ..Default::default() });
+            plant.tell();
+        };
+        if !o.wait_stand(seen) {
+            eprintln!("policy: 励磁せずに終了しました\r");
+            return Ok(());
+        }
+    }
+
+    // CH5 を待つ間にモータ電源だけが入れ直されると、原点が無効のまま立ってしまう。
+    if a.require_prepared {
+        let legs = &plant.hw().legs;
+        legs.request_all(BusRequest::ReadPid).map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_millis(300));
+        let t0 = Instant::now();
+        let read = || legs.buses().iter().flat_map(|b| b.pids()).collect::<Option<Vec<_>>>();
+        while read().is_none() && t0.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        match read() {
+            None => return Err("モータのゲインを読めません（モータ電源と配線を確認）".into()),
+            Some(p) if p.iter().any(crate::prepare::is_default_speed) => {
+                return Err("モータ電源が入れ直されています。支度（prepare）からやり直します".into())
+            }
+            Some(_) => {}
+        }
+    }
 
     plant.arm()?;
     // 脱力のまま数周期回して 12 軸と IMU を読む。
@@ -557,9 +848,18 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         return Err("まだ読めていない軸があります（配線・電源を確認）".into());
     }
     let (inp0, tilt0) = obs_input(&obs)?;
-    if tilt0 > TILT_ABORT_RAD {
+    if tilt0 > STAND_TILT_RAD {
         plant.disarm()?;
-        return Err(format!("起動時の傾きが {:.0}° — 機体を水平にしてから", tilt0.to_degrees()));
+        return Err(format!("胴体が {:.0}° 傾いているので立ちません — 機体を水平に伏せてください", tilt0.to_degrees()));
+    }
+    let volts = crate::soft_stop::supply_voltage(&obs);
+    eprintln!("policy: 電源 {}\r", volts.map_or("— V（読めません）".into(), |v| format!("{v:.1} V")));
+    if let Some(lim) = a.low_voltage {
+        let need = lim + crate::soft_stop::STAND_MARGIN_V;
+        if volts.is_none_or(|v| v < need) {
+            plant.disarm()?;
+            return Err(format!("電源電圧が {need:.1} V に足りないか読めないので立ちません。充電してください"));
+        }
     }
     let start_isaac = inp0.joint_q_isaac;
     let default_isaac = ctl.default_pose_isaac();
@@ -574,26 +874,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         }
     };
 
-    // ── A: 実測姿勢 → 立位へランプ ──
-    eprintln!("policy: 立位へ {RAMP_SECS} s でランプします");
-    let ramp_n = (RAMP_SECS / CONTROL_DT) as u64;
-    for i in 0..=ramp_n {
-        let p = i as f64 / ramp_n as f64;
-        let q: [f64; 12] = core::array::from_fn(|j| (1.0 - p) * start_isaac[j] + p * default_isaac[j]);
-        write_leg_targets(&mut cmd, &q, 0.0, 0.0, max_speed);
-        plant.exchange(&cmd, &mut obs)?;
-        sleep_until_next(&mut tick);
-    }
-    for _ in 0..(0.5 / CONTROL_DT) as u64 {
-        plant.exchange(&cmd, &mut obs)?;
-        sleep_until_next(&mut tick);
-    }
-
-    // ── B: 方策ループ ──
-    let clamp = cmd_clamp(&a, &ctl);
+    // キーはランプの前から受ける（動き出しの途中でも止められるように）。
     let cmd_shared = Arc::new(Mutex::new(clamp(a.cmd0)));
-    let quit = Arc::new(AtomicBool::new(false));
-    let kb = if a.keyboard {
+    let kb = if op.is_some() {
+        None
+    } else if a.keyboard {
         Some(spawn_keyboard(cmd_shared.clone(), quit.clone(), clamp.clone())?)
     } else {
         eprintln!(
@@ -602,8 +887,56 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         );
         None
     };
+
+    // ── A: 実測姿勢 → 立位へランプ ──
+    eprintln!("policy: 股を寄せてから立ちます（{} s、q / Ctrl-C でその場から沈めて脱力）\r", crate::soft_stop::STAND_SECS);
+    plant.tele.phase("stand");
+    let ramp_n = (crate::soft_stop::STAND_SECS / CONTROL_DT) as u64;
+    // ランプ中も CH5 の脱力と終了操作を見る。
+    let mut relax = false;
+    let stop = |op: &mut Option<Operator>, relax: &mut bool| {
+        *relax = *relax || op.as_mut().is_some_and(|o| o.poll() == Action::Relax);
+        *relax || quit.load(Ordering::Relaxed)
+    };
+    for i in 0..=ramp_n {
+        if stop(&mut op, &mut relax) {
+            break;
+        }
+        let q = crate::soft_stop::stand_target(&start_isaac, &default_isaac, i as f64 * CONTROL_DT);
+        write_leg_targets(&mut cmd, &q, 0.0, 0.0, max_speed);
+        plant.exchange(&cmd, &mut obs)?;
+        sleep_until_next(&mut tick);
+    }
+    for _ in 0..(0.5 / CONTROL_DT) as u64 {
+        if stop(&mut op, &mut relax) {
+            break;
+        }
+        plant.exchange(&cmd, &mut obs)?;
+        sleep_until_next(&mut tick);
+    }
+
+    // 立ち上がりの途中で止めたら、立位まで行かずにその場から沈めて脱力する。
+    if relax || quit.load(Ordering::Relaxed) {
+        plant.tele.phase("sink");
+        eprintln!("\r\npolicy: 立ち上がりを中止しました。ブレーキで沈めてから脱力します\r");
+        crate::soft_stop::brake(
+            &mut plant.plant,
+            &mut cmd,
+            &mut obs,
+            crate::soft_stop::BRAKE_SECS,
+            &mut || sleep_until_next(&mut tick),
+        );
+        drop(plant);
+        if let Some(h) = kb {
+            let _ = h.join();
+        }
+        return Ok(());
+    }
+
+    // ── B: 方策ループ ──
     ctl.reset();
     let mut held = ctl.hold();
+    let mut smooth = Smoother::new(a.smooth, default_isaac);
     let mut faults: u32 = 0;
     let mut status = Instant::now();
     let run_start = Instant::now();
@@ -628,18 +961,66 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         if a.hold { "--hold — 方策は走らせず立位を保持して観測だけ表示します" } else { "RUNNING" }
     );
 
-    while !quit.load(Ordering::Relaxed) {
-        if let Some(d) = a.duration {
-            if run_start.elapsed().as_secs_f64() >= d {
-                break;
-            }
+    plant.tele.phase(if a.hold { "hold" } else { "run" });
+    // 終了操作・時間切れ・過熱では、踏み替えの途中から下ろすとふらつく。速度 0 が SETTLE_TICKS 続いてから抜ける。
+    let mut ending = false;
+    let mut height = match (a.height_min, &mut ctl) {
+        (Some(min), Controller::Nrl(c)) => {
+            let (min, top) = (c.set_height_target(min)?, c.set_height_target(a.height.unwrap_or(f64::MAX))?);
+            eprintln!("policy: 高さ — スティック中立以上 = {top:.3} m、いっぱい下 = {min:.3} m\r");
+            Some(HeightStick { top, min: min.min(top), now: top })
+        }
+        _ => None,
+    };
+    let mut low_v = a.low_voltage.map(crate::soft_stop::LowVoltage::new);
+    let mut still: u32 = 0;
+    let mut vy_now = 0.0;
+    // 端末でなければ（サービスのログ）10 秒に 1 行にする。
+    let (status_every, status_end) = if std::io::stderr().is_terminal() { (0.5, "   ") } else { (10.0, "\n") };
+    while !relax {
+        let timeout = a.duration.is_some_and(|d| run_start.elapsed().as_secs_f64() >= d);
+        if !ending && (timeout || quit.load(Ordering::Relaxed)) {
+            ending = true;
+            eprintln!("\r\npolicy: 終了します。足踏みを止めてから下ろします\r");
+        }
+        if ending && (a.hold || still >= SETTLE_TICKS) {
+            break;
         }
         plant.exchange(&cmd, &mut obs)?;
-        let cmd_user = *cmd_shared.lock().unwrap();
+        if let Some((name, t)) = crate::soft_stop::overheated(&obs).filter(|_| !ending) {
+            eprintln!("\r\npolicy: {name} が {t:.0} ℃ です。伏せまで下ろして終了します（冷めるまで待ってください）\r");
+            ending = true;
+        }
+        let volts = crate::soft_stop::supply_voltage(&obs);
+        if low_v.as_mut().is_some_and(|w| w.step(volts)) && !ending {
+            eprintln!("\r\npolicy: 電源電圧が {:.1} V です。伏せまで下ろして終了します（充電してください）\r", volts.unwrap_or(f64::NAN));
+            ending = true;
+        }
+        let cmd_user = match op.as_mut().map(Operator::poll) {
+            Some(Action::Relax) => {
+                relax = true;
+                break;
+            }
+            Some(Action::Drive(c)) => c,
+            None => *cmd_shared.lock().unwrap(),
+        };
+        // リンクが切れたら今の高さのまま。終わるときは元の高さへ戻す。
+        let stick = if ending { Some(0.0) } else { op.as_ref().and_then(Operator::height) };
+        if let (Some(hs), Some(x), Controller::Nrl(c)) = (height.as_mut(), stick, &mut ctl) {
+            c.set_height_target(hs.step(x, CONTROL_DT))?;
+        }
+        let mut cmd_user = if ending { [0.0; 3] } else { cmd_user };
+        if let Some(rate) = a.vy_rate {
+            vy_now = slew(vy_now, cmd_user[1], rate, CONTROL_DT);
+            cmd_user[1] = vy_now;
+        }
+        still = if cmd_user == [0.0; 3] { still.saturating_add(1) } else { 0 };
         let cmd_now = match servo.as_mut() {
             Some(sv) => sv.apply(obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0), cmd_user, CONTROL_DT),
             None => cmd_user,
         };
+        let (source, link) = op.as_ref().map_or(("", None), Operator::source);
+        plant.tele.drive(crate::telemetry::Drive { cmd: cmd_now, height: ctl.height(), source, link });
         let mut invalid = obs.any_unread();
         for i in 0..12 {
             if let Some(st) = obs.get(AxisId::new(i as u16)) {
@@ -657,20 +1038,20 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 } else if !a.hold {
                     match ctl.tick(&inp, cmd_now) {
                         Ok(q) => {
-                            held = q;
+                            held = smooth.step(q);
                             faults = 0;
                         }
                         Err(e) => {
                             faults += 1;
                             eprintln!("policy: 推論失敗（保持）: {e}\r");
-                            held = ctl.hold();
+                            held = smooth.step(ctl.hold());
                         }
                     }
                 }
                 if let Some(r) = rec.as_mut() {
                     let rpy = obs.imu.map(|i| i.rpy_rad).unwrap_or([0.0; 3]);
                     let q_des = if a.hold { default_isaac } else { held };
-                    r.row(run_start.elapsed().as_secs_f64(), cmd_now, &q_des, &inp, rpy, &obs);
+                    r.row(run_start.elapsed().as_secs_f64(), cmd_now, &q_des, &inp, rpy, &obs, ctl.height());
                 }
             }
             Err(e) => {
@@ -686,15 +1067,15 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         write_leg_targets(&mut cmd, &target, 0.0, 0.0, max_speed);
         sleep_until_next(&mut tick);
 
-        if status.elapsed().as_secs_f64() > 0.5 {
+        if status.elapsed().as_secs_f64() > status_every {
             let imu = obs.imu.unwrap_or_default();
             eprint!(
-                "\rpolicy: t={:6.1}s cmd=({:+.2},{:+.2},{:+.2}) {}rpy=({:+.2},{:+.2}) gyro_z={:+.2} {}   ",
+                "\rpolicy: t={:6.1}s cmd=({:+.2},{:+.2},{:+.2}) {}rpy=({:+.2},{:+.2}) gyro_z={:+.2} {}{status_end}",
                 ctl.gait_time_s(),
                 cmd_now[0],
                 cmd_now[1],
                 cmd_now[2],
-                ctl.status(),
+                ctl.status() + &op.as_ref().map_or(String::new(), Operator::status),
                 imu.rpy_rad[0],
                 imu.rpy_rad[1],
                 imu.gyro_rad_s[2],
@@ -710,28 +1091,229 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         eprintln!("\r\npolicy: --record {} 行を書きました\r", n);
     }
 
-    // ── C: 終了。中断は即脱力、通常終了は立位へ戻してから脱力 ──
-    if let Some(msg) = abort {
+    // ── C: 終了。中断と CH5 はブレーキで沈めてから、通常終了は立位 → 伏せと下ろしてから脱力 ──
+    let mut wait = || sleep_until_next(&mut tick);
+    plant.tele.drive(Default::default());
+    if abort.is_some() || relax {
+        plant.tele.phase("sink");
+        if relax {
+            eprintln!("\r\npolicy: 脱力の操作（CH5 かパッド）です。ブレーキで沈めてから脱力します\r");
+        }
+        crate::soft_stop::brake(&mut plant.plant, &mut cmd, &mut obs, crate::soft_stop::BRAKE_SECS, &mut wait);
         plant.disarm()?;
         if let Some(h) = kb {
             let _ = h.join();
         }
-        return Err(msg);
+        return abort.map_or(Ok(()), Err);
     }
-    eprintln!("\r\npolicy: 立位へ戻して脱力します\r");
+    let prone = crate::soft_stop::prone_pose(&cfg);
+    eprintln!(
+        "\r\npolicy: 立位へ戻し、{}から脱力します\r",
+        if prone.is_some() { "伏せまで下ろして" } else { "ブレーキで沈めて" }
+    );
+    plant.tele.phase("lower");
     let (inp_end, _) = obs_input(&obs)?;
     let from = inp_end.joint_q_isaac;
     let down_n = (1.0 / CONTROL_DT) as u64;
+    // 下ろす途中で CH5 が脱力になったら、下ろすのをやめてその場からブレーキで沈める。
+    let mut relax = false;
+    let mut cancel = || {
+        relax = relax || op.as_mut().is_some_and(|o| o.poll() == Action::Relax);
+        relax
+    };
     for i in 0..=down_n {
+        if cancel() {
+            break;
+        }
         let p = i as f64 / down_n as f64;
         let q: [f64; 12] = core::array::from_fn(|j| (1.0 - p) * from[j] + p * default_isaac[j]);
         write_leg_targets(&mut cmd, &q, 0.0, 0.0, max_speed);
         plant.exchange(&cmd, &mut obs)?;
-        sleep_until_next(&mut tick);
+        wait();
     }
+    let mut lowered = false;
+    if let Some(prone) = prone {
+        let gains = (0.0, 0.0, max_speed);
+        lowered = crate::soft_stop::lower(&mut plant.plant, &mut cmd, &mut obs, &prone, gains, &mut cancel, &mut wait)?;
+    }
+    let secs = if lowered { crate::soft_stop::SETTLE_SECS } else { crate::soft_stop::BRAKE_SECS };
+    crate::soft_stop::brake(&mut plant.plant, &mut cmd, &mut obs, secs, &mut wait);
     plant.disarm()?;
     if let Some(h) = kb {
         let _ = h.join();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod relax_tests {
+    use super::*;
+    use misa_runner::misa_core::{AxisTable, PlantCaps};
+    use std::sync::mpsc::{channel, Sender};
+
+    /// 実機のバスと同じく、要求は別スレッドが処理し、drop で先に停止フラグが立つ。
+    struct SlowBus {
+        tx: Sender<()>,
+        stop: Arc<AtomicBool>,
+        th: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl SlowBus {
+        fn new(off: Arc<AtomicBool>) -> Self {
+            let (tx, rx) = channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let s = stop.clone();
+            let th = std::thread::spawn(move || {
+                while !s.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    if !s.load(Ordering::Relaxed) && rx.try_recv().is_ok() {
+                        off.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+            Self { tx, stop, th: Some(th) }
+        }
+    }
+
+    impl Drop for SlowBus {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = self.th.take().unwrap().join();
+        }
+    }
+
+    impl Plant for SlowBus {
+        fn axes(&self) -> &AxisTable {
+            unimplemented!()
+        }
+        fn capabilities(&self) -> &PlantCaps {
+            unimplemented!()
+        }
+        fn arm(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn disarm(&mut self) -> Result<(), String> {
+            self.tx.send(()).map_err(|e| e.to_string())
+        }
+        fn exchange(&mut self, _: &Command, _: &mut Observation) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn height_stick_lowers_slowly_and_never_rises_above_top() {
+        let mut h = HeightStick { top: 0.245, min: 0.16, now: 0.245 };
+        assert_eq!(h.step(0.0, CONTROL_DT), 0.245);
+        assert_eq!(h.step(1.0, CONTROL_DT), 0.245, "中立より上でも高くならない");
+        assert!((h.step(-1.0, CONTROL_DT) - 0.243).abs() < 1e-12, "0.1 m/s を超えて動かない");
+        for _ in 0..100 {
+            h.step(-1.0, CONTROL_DT);
+        }
+        assert!((h.now - 0.16).abs() < 1e-12);
+        for _ in 0..100 {
+            h.step(-0.5, CONTROL_DT);
+        }
+        assert!((h.now - 0.2025).abs() < 1e-12);
+    }
+
+    #[test]
+    fn disarm_reaches_the_bus_on_every_exit() {
+        // 直す前の経路: 送ってすぐ畳むと届かない。
+        let off = Arc::new(AtomicBool::new(false));
+        let mut bare = SlowBus::new(off.clone());
+        bare.disarm().unwrap();
+        drop(bare);
+        assert!(!off.load(Ordering::Relaxed), "模型が不具合を再現していない");
+
+        let guard = |off: &Arc<AtomicBool>| Relaxing {
+            plant: SlowBus::new(off.clone()),
+            quit: Arc::new(AtomicBool::new(false)),
+        };
+        // 通常の復帰
+        let off = Arc::new(AtomicBool::new(false));
+        drop(guard(&off));
+        assert!(off.load(Ordering::Relaxed));
+        // `?` での早期復帰
+        let off = Arc::new(AtomicBool::new(false));
+        let r = (|| -> Result<(), String> {
+            let _p = guard(&off);
+            Err::<(), _>("途中のエラー".to_string())?;
+            Ok(())
+        })();
+        assert!(r.is_err() && off.load(Ordering::Relaxed));
+        // panic（端末が切れたときの eprintln! など）
+        let off = Arc::new(AtomicBool::new(false));
+        let g = guard(&off);
+        let r = std::thread::spawn(move || {
+            let _p = g;
+            panic!("テスト用");
+        })
+        .join();
+        assert!(r.is_err() && off.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn signal_becomes_quit() {
+        let quit = Arc::new(AtomicBool::new(false));
+        quit_on_signal(quit.clone());
+        unsafe { libc::raise(libc::SIGHUP) };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(quit.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod smooth_tests {
+    #[test]
+    fn sideways_command_ramps_to_exact_zero_and_through_a_reversal() {
+        let (mut v, mut n) = (0.15, 0);
+        while v != 0.0 {
+            let next = super::slew(v, 0.0, 0.3, 0.02);
+            assert!((next - v).abs() <= 0.006 + 1e-12);
+            v = next;
+            n += 1;
+            assert!(n <= 26, "0.15 m/s から約 0.5 s で止まる");
+        }
+        assert!(n >= 25);
+        for _ in 0..51 {
+            v = super::slew(v, -0.15, 0.3, 0.02);
+        }
+        assert_eq!(v, -0.15);
+    }
+
+    use super::Smoother;
+
+    #[test]
+    fn smoother_passes_through_and_settles() {
+        let mut s = Smoother::new(1.0, [0.0; 12]);
+        assert_eq!(s.step([0.3; 12]), [0.3; 12]);
+        let mut s = Smoother::new(0.5, [0.0; 12]);
+        assert_eq!(s.step([1.0; 12]), [0.5; 12]);
+        // 1 tick ごとに ±1 と振れる入力は a/(2−a) = 1/3 に縮む
+        let mut y = 0.0;
+        for k in 0..60 {
+            y = s.step([if k % 2 == 0 { 1.0 } else { -1.0 }; 12])[0];
+        }
+        assert!((y.abs() - 1.0 / 3.0).abs() < 1e-6);
+        for _ in 0..60 {
+            s.step([1.0; 12]);
+        }
+        assert!((s.step([1.0; 12])[0] - 1.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::normalize_key;
+    use crossterm::event::KeyCode;
+
+    #[test]
+    fn upper_and_full_width_keys_are_accepted() {
+        for c in ['w', 'W', '\u{ff57}', '\u{ff37}'] {
+            assert_eq!(normalize_key(KeyCode::Char(c)), KeyCode::Char('w'));
+        }
+        assert_eq!(normalize_key(KeyCode::Char('\u{ff51}')), KeyCode::Char('q'));
+        assert_eq!(normalize_key(KeyCode::Char('\u{3000}')), KeyCode::Char(' '));
+        assert_eq!(normalize_key(KeyCode::Up), KeyCode::Up);
+    }
 }

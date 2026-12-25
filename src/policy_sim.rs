@@ -31,7 +31,7 @@ use misa_runner::viz;
 use misa_runner::AppConfig;
 
 use crate::policy::{
-    cmd_clamp, load_controller, obs_input, spawn_keyboard, write_leg_targets, Args, Recorder, CONTROL_DT,
+    cmd_clamp, load_controller, obs_input, open_gamepad, spawn_keyboard, write_leg_targets, Args, Recorder, CONTROL_DT,
 };
 
 /// 物理の刻み [s]（学習側 sim.dt と同じ）。
@@ -164,6 +164,8 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     let clamp = cmd_clamp(a, &ctl);
     let cmd_shared = Arc::new(Mutex::new(clamp(a.cmd0)));
     let quit = Arc::new(AtomicBool::new(false));
+    let mut op = open_gamepad(a)?
+        .map(|p| crate::operator::Operator::start(Some(p), None, quit.clone(), clamp.clone()));
     let kb = if a.keyboard {
         Some(spawn_keyboard(cmd_shared.clone(), quit.clone(), clamp.clone())?)
     } else {
@@ -178,6 +180,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
 
     ctl.reset();
     let mut held = ctl.hold();
+    let mut smooth = crate::policy::Smoother::new(a.smooth, DEFAULT_ISAAC);
     let start_xy = plant.base_position().map(|p| [p[0], p[1]]).unwrap_or([0.0; 2]);
     // ヨーは毎周期積算する（アンラップ）。最終 rpy の差を ±π に折ると、
     // 半回転を超えた旋回試行の符号が反転して見える（Python 側 sim2sim で
@@ -206,6 +209,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         }
         sv
     });
+    let mut vy_now = 0.0;
     eprintln!("policy-sim: RUNNING\r");
     while !quit.load(Ordering::Relaxed) {
         let t = k as f64 * CONTROL_DT;
@@ -214,7 +218,15 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
                 break;
             }
         }
-        let cmd_user = *cmd_shared.lock().unwrap();
+        let mut cmd_user = match op.as_mut().map(|o| o.poll()) {
+            Some(crate::operator::Action::Drive(c)) => c,
+            Some(crate::operator::Action::Relax) => break, // --sbus は --sim で弾くので来ない
+            None => *cmd_shared.lock().unwrap(),
+        };
+        if let Some(rate) = a.vy_rate {
+            vy_now = crate::policy::slew(vy_now, cmd_user[1], rate, CONTROL_DT);
+            cmd_user[1] = vy_now;
+        }
         let cmd_now = match servo.as_mut() {
             Some(sv) => sv.apply(obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0), cmd_user, CONTROL_DT),
             None => cmd_user,
@@ -236,17 +248,17 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         }
         if !a.hold {
             match ctl.tick(&inp, cmd_now) {
-                Ok(q) => held = q,
+                Ok(q) => held = smooth.step(q),
                 Err(e) => {
                     eprintln!("policy-sim: 推論失敗（保持）: {e}\r");
-                    held = ctl.hold();
+                    held = smooth.step(ctl.hold());
                 }
             }
         }
         if let Some(r) = rec.as_mut() {
             let rpy = obs.imu.map(|i| i.rpy_rad).unwrap_or([0.0; 3]);
             let q_des = if a.hold { DEFAULT_ISAAC } else { held };
-            r.row(t, cmd_now, &q_des, &inp, rpy, &obs);
+            r.row(t, cmd_now, &q_des, &inp, rpy, &obs, ctl.height());
         }
         ring.push_back(if a.hold { DEFAULT_ISAAC } else { held });
         let delayed = ring.pop_front().unwrap_or(DEFAULT_ISAAC);
@@ -294,7 +306,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
             status = Instant::now();
         }
         // 実時間で回す（ヘッドレスなら速度は物理任せでもよいが、viz とキーの都合）。
-        if a.keyboard || a.viz {
+        if a.keyboard || a.gamepad || a.viz {
             let wall = Instant::now();
             let _ = wall;
             std::thread::sleep(std::time::Duration::from_secs_f64(CONTROL_DT * 0.8));
