@@ -11,7 +11,8 @@
 //! - evdev は無操作だとイベントが来ないので、本体の「来ない」は切断と見なせない。一方 Bluetooth の電源断・
 //!   圏外では、カーネルがデバイスを消すまで約 20 秒、**許可ボタンが押されたまま残る**（8BitDo Ultimate 2C で実測）。
 //!   そこで hid-nintendo が作る `… (IMU)` デバイス（常に流れ続ける）を心拍に使い、[`HEARTBEAT`] 途絶えたら
-//!   切断として扱う。心拍の無い Bluetooth パッドは操縦に使わせない。
+//!   切断として扱う。専用ドライバの無いパッド（SBC の DualSense）は、代わりに Bluetooth アダプタの ACL 受信数が
+//!   増え続けることを見る（[`hci`]）。どちらも使えない Bluetooth パッドは操縦に使わせない。
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +35,9 @@ const MAP_SWITCH: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,enable=BTN_TL,quit=BTN_
 /// Xbox 系の並び（xpad ドライバ・hid-nintendo など）。enable = L1、quit = START / ＋。
 const MAP_XBOX: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,enable=BTN_TL,quit=BTN_START";
 
+/// DualSense を hid-generic で見たときの並び（hid-playstation 無し）。enable = L1、quit = OPTIONS。
+const MAP_DUALSENSE: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_Z,enable=BTN_WEST,quit=BTN_TR2";
+
 /// 軸とボタンの割り当て。軸は (コード, 向き)。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Map {
@@ -49,6 +53,7 @@ impl Map {
         match spec {
             "switch" => return Self::parse(MAP_SWITCH),
             "xbox" => return Self::parse(MAP_XBOX),
+            "dualsense" => return Self::parse(MAP_DUALSENSE),
             _ => {}
         }
         let mut m = Self {
@@ -63,7 +68,7 @@ impl Map {
         for item in spec.split(',') {
             let (k, v) = item
                 .split_once('=')
-                .ok_or_else(|| format!("--gamepad-map: {item:?} は 名前=コード の形ではありません（switch / xbox も可）"))?;
+                .ok_or_else(|| format!("--gamepad-map: {item:?} は 名前=コード の形ではありません（switch / xbox / dualsense も可）"))?;
             let key = |v: &str| v.parse::<KeyCode>().map_err(|_| format!("--gamepad-map: 知らないボタン {v:?}"));
             let i = match k.trim() {
                 "vx" => 0,
@@ -159,38 +164,59 @@ impl Gate {
     }
 }
 
-/// 常にデータが流れるデバイスの最終受信時刻。
+/// 心拍のもと。
+enum Pulse {
+    /// 常に流れ続ける `… (IMU)` デバイス。
+    Imu(Device),
+    /// アダプタの ACL 受信数（パッドが唯一の接続のときだけ使える）。
+    Hci { link: hci::Link, rx: u32 },
+}
+
+/// 常に流れるデータの最終受信時刻。
 struct Heartbeat {
-    dev: Device,
+    pulse: Pulse,
     last: Instant,
 }
 
 impl Heartbeat {
-    /// `pad` と同じ固有 ID を持つ `… (IMU)` を探す。
     fn find(pad: &Device) -> Option<Self> {
         let (name, uniq) = identity(pad);
         if uniq.is_empty() {
             return None;
         }
-        let want = format!("{name} (IMU)");
-        let (_, dev) = evdev::enumerate().find(|(_, d)| identity(d) == (want.clone(), uniq.clone()))?;
-        dev.set_nonblocking(true).ok()?;
-        Some(Self { dev, last: Instant::now() })
+        let want = (format!("{name} (IMU)"), uniq.clone());
+        let pulse = match evdev::enumerate().find(|(_, d)| identity(d) == want) {
+            Some((_, dev)) => {
+                dev.set_nonblocking(true).ok()?;
+                Pulse::Imu(dev)
+            }
+            None if pad.input_id().bus_type() == BusType::BUS_BLUETOOTH => {
+                let link = hci::Link::open(pad.physical_path()?, &uniq)?;
+                let rx = link.acl_rx().ok()?;
+                Pulse::Hci { link, rx }
+            }
+            None => return None,
+        };
+        Some(Self { pulse, last: Instant::now() })
     }
 
-    /// たまったイベントを読み捨て、1 つでもあれば時刻を更新する。
+    /// 新しいデータが来ていれば時刻を更新する。
     fn drain(&mut self) -> io::Result<bool> {
-        match self.dev.fetch_events() {
-            Ok(ev) => {
-                let any = ev.count() > 0;
-                if any {
-                    self.last = Instant::now();
-                }
-                Ok(any)
+        let any = match &mut self.pulse {
+            Pulse::Imu(dev) => match dev.fetch_events() {
+                Ok(ev) => ev.count() > 0,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => false,
+                Err(e) => return Err(e),
+            },
+            Pulse::Hci { link, rx } => {
+                let now = link.acl_rx()?;
+                std::mem::replace(rx, now) != now
             }
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(false),
-            Err(e) => Err(e),
+        };
+        if any {
+            self.last = Instant::now();
         }
+        Ok(any)
     }
 
     /// 開いた後に**新しい**データが届くのを待つ。
@@ -203,6 +229,92 @@ impl Heartbeat {
             std::thread::sleep(POLL);
         }
         false
+    }
+
+    fn kind(&self) -> &'static str {
+        match self.pulse {
+            Pulse::Imu(_) => "IMU",
+            Pulse::Hci { .. } => "Bluetooth 受信数",
+        }
+    }
+}
+
+/// `hciconfig` と同じ ioctl でアダプタの統計を読む（root 不要）。
+mod hci {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    const GET_DEV_INFO: u32 = 0x8004_48d3; // _IOR('H', 211, int)
+    const GET_CONN_LIST: u32 = 0x8004_48d4; // _IOR('H', 212, int)
+    const ACL_LINK: u8 = 1;
+    const MAX_CONN: usize = 8;
+
+    pub(super) struct Link {
+        fd: OwnedFd,
+        dev: u16,
+        pad: [u8; 6],
+    }
+
+    /// `aa:bb:…` → カーネルの並び（逆順）。
+    pub(super) fn bdaddr(s: &str) -> Option<[u8; 6]> {
+        let mut out = [0; 6];
+        let mut n = 0;
+        for (i, p) in s.split(':').enumerate() {
+            *out.get_mut(5usize.checked_sub(i)?)? = u8::from_str_radix(p, 16).ok()?;
+            n += 1;
+        }
+        (n == 6).then_some(out)
+    }
+
+    impl Link {
+        pub(super) fn open(adapter: &str, pad: &str) -> Option<Self> {
+            let (adapter, pad) = (bdaddr(adapter)?, bdaddr(pad)?);
+            // SAFETY: plain socket(2); the fd is owned right away.
+            let fd = unsafe {
+                let fd = libc::socket(libc::AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 1);
+                if fd < 0 {
+                    return None;
+                }
+                OwnedFd::from_raw_fd(fd)
+            };
+            let mut l = Self { fd, dev: 0, pad };
+            for dev in 0..8 {
+                l.dev = dev;
+                if l.info().is_ok_and(|b| b[10..16] == adapter) {
+                    return Some(l);
+                }
+            }
+            None
+        }
+
+        fn ioctl(&self, req: u32, buf: &mut [u8]) -> io::Result<()> {
+            // SAFETY: callers pass buffers at least as large as the kernel writes for `req`.
+            let r = unsafe { libc::ioctl(self.fd.as_raw_fd(), req as _, buf.as_mut_ptr()) };
+            if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        }
+
+        /// `struct hci_dev_info`（92 バイト）。
+        fn info(&self) -> io::Result<[u8; 128]> {
+            let mut b = [0u8; 128];
+            b[..2].copy_from_slice(&self.dev.to_ne_bytes());
+            self.ioctl(GET_DEV_INFO, &mut b)?;
+            Ok(b)
+        }
+
+        /// ACL 受信数。ほかの機器もつながっていると、どちらのデータか分からないのでエラー。
+        pub(super) fn acl_rx(&self) -> io::Result<u32> {
+            let mut b = [0u8; 4 + 16 * MAX_CONN];
+            b[..2].copy_from_slice(&self.dev.to_ne_bytes());
+            b[2..4].copy_from_slice(&(MAX_CONN as u16).to_ne_bytes());
+            self.ioctl(GET_CONN_LIST, &mut b)?;
+            let n = (u16::from_ne_bytes([b[2], b[3]]) as usize).min(MAX_CONN);
+            let c = &b[4..20];
+            if n != 1 || c[2..8] != self.pad || c[8] != ACL_LINK {
+                return Err(io::Error::other(format!("Bluetooth の接続がパッド 1 台だけではありません（{n} 台）")));
+            }
+            let i = self.info()?;
+            Ok(u32::from_ne_bytes([i[72], i[73], i[74], i[75]]))
+        }
     }
 }
 
@@ -261,7 +373,7 @@ impl Pad {
             }
             None if pad.dev.input_id().bus_type() == BusType::BUS_BLUETOOTH => {
                 return Err(format!(
-                    "{}: 切断をすぐ検出するための IMU デバイスが読めません（hid-nintendo の読み込みと input グループを確認）。\
+                    "{}: 切断をすぐ検出する手段がありません（ほかの Bluetooth 機器を外す。input グループも確認）。\
                      このままでは切断後も約 20 秒動き続けるため、操縦には使えません",
                     pad.label
                 ))
@@ -423,7 +535,7 @@ pub(crate) fn monitor(args: &[String]) -> Result<(), String> {
             "--gamepad-map" => map = Map::parse(val()?)?,
             _ => {
                 return Err("usage: namiashi-run gamepad [--gamepad-device /dev/input/eventN|名前の一部] \
-                            [--gamepad-map switch|xbox|vx=-ABS_Y,...]"
+                            [--gamepad-map switch|xbox|dualsense|vx=-ABS_Y,...]"
                     .into())
             }
         }
@@ -456,7 +568,7 @@ pub(crate) fn monitor(args: &[String]) -> Result<(), String> {
             if !h.wait(Duration::from_secs(1)) {
                 return Err("つながっていますがデータが届いていません。つなぎ直してください".into());
             }
-            println!("  心拍: あり（{} ms 途絶えたら切断扱い）", HEARTBEAT.as_millis());
+            println!("  心拍: あり（{}、{} ms 途絶えたら切断扱い）", h.kind(), HEARTBEAT.as_millis());
         }
         None => println!("  ⚠ 心拍: なし（Bluetooth では操縦に使えません）"),
     }
@@ -497,6 +609,14 @@ mod tests {
     }
     fn frame(axes: [f64; 3], enable: bool) -> Frame {
         Frame { axes, enable, quit: false }
+    }
+
+    #[test]
+    fn bdaddr_is_reversed() {
+        assert_eq!(hci::bdaddr("11:22:33:44:55:66"), Some([0x66, 0x55, 0x44, 0x33, 0x22, 0x11]));
+        for bad in ["", "11:22", "11:22:33:44:55:66:00", "zz:22:33:44:55:66"] {
+            assert_eq!(hci::bdaddr(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
