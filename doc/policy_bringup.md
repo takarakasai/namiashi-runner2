@@ -234,6 +234,16 @@ bluetoothctl                        # power on / agent on / default-agent / scan
 - 戻ったときに CH5 が脱力なら、その場から沈めて脱力する。送信機を入れ直すときは CH5 の位置に注意。
 - `--sim` では使えない（受信機は機体の CH348 の先）。`--keys`・`--vx` などとも併用しない。
 
+### 実機の起動: `scripts/run_policy.sh`
+
+ゲインはモータの RAM にしか無く、電源を切ると硬い既定値に戻る。このスクリプトは毎回 12 軸に書いて読み直し、
+そろわなければ方策を動かさない。先に `cargo build --release --bin namiashi-run --example set_gains`。
+
+```sh
+scripts/run_policy.sh --gamepad --vx-max 0.2 --vy-max 0 --wz-max 0.5 --smooth 0.5 --heading-hold 2 0.5 --duration 60 --record ~/walk.csv
+scripts/run_policy.sh --sbus    --vx-max 0.2 --vy-max 0 --wz-max 0.5 --smooth 0.5 --heading-hold 2 0.5 --duration 60 --record ~/walk.csv
+```
+
 ## 7. 新しい機体の初日（2026-12-22 ごろ、namiashi_rl の T19 / T22）
 
 候補（namiashi_rl の `deploy/`）。どれも `--contract nrl`、MODEL.nrl.json を同じディレクトリに置く:
