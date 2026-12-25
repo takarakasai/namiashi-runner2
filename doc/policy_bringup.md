@@ -128,6 +128,8 @@ cargo run --release -- policy --contract nrl --model MODEL.onnx --keys --vx-max 
 - 指令の範囲は MODEL.nrl.json（T15〜 は vx ±0.75、vy ±0.3、wz ±1.0）でクランプ。`--vx-max` / `--vy-max` / `--wz-max` でさらに絞れる。
 - **T22 の後退は 0.1 m/s まで（`--vx-back-max 0.1`）。** 実機の転倒停止 4 回（2026-12-25）はすべて 0.15 m/s 以上の後退の途中か直後だった。
   T45 は 0.2 m/s の後退を 1 回（2.1 s）通した。回数が少ないので、床ではロープを付けて続ける。
+- 胴体の高さ: `--height-min 0.16`（`--sbus`、T27 以降の方策）で、CH3 を中立から下げるほど低くなる（中立以上は `--height`、既定 0.245 m）。
+  0.1 m/s で動き、リンクが切れたら高さを保つ。CH8 が ON の間は元の高さに戻る。記録の `cmd_h` に残る。
 - **その場旋回は `--wz-max` を 0.34 より大きくしないと足が動かない**（歩調は |v| + 0.15·|wz| > 0.05 で動く）。T45 は 0.7 で実機 0.45〜0.51 rad/s。
 - 状態表示に `ramp=(…) φ=…` が出る（ランプ後の指令と位相）。立ち止まると φ が止まる。
 - `cargo test nrl` が、namiashi_rl の MuJoCo sim2sim（Python）で回した T18 の 230 tick と同じ q_des を出すことを

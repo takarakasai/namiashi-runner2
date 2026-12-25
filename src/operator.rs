@@ -44,21 +44,23 @@ struct SbusIn {
     mode: ModeRequest,
     /// vx, vy, wz（−1..1、不感帯の適用後 = 中立はちょうど 0）
     axes: [f64; 3],
+    /// 高さのスティック（−1..1）。リンクが切れている間は 0。
+    height: f64,
 }
 
 impl SbusIn {
-    /// `max` はプロファイルの `[gait]` の (vx, vy, wz) 上限（`Teleop` が掛けた分を戻す）。
-    fn new(intent: &Intent, frame_lost: bool, max: [f64; 3]) -> Self {
+    /// `max` はプロファイルの `[gait]` の (vx, vy, wz, 高さの幅)（`Teleop` が掛けた分を戻す）。
+    fn new(intent: &Intent, frame_lost: bool, max: [f64; 4]) -> Self {
         let link = intent.link_ok && !frame_lost;
-        let v = [intent.velocity.vx_m_s, intent.velocity.vy_m_s, intent.velocity.wz_rad_s];
-        let axes = core::array::from_fn(|i| {
+        let v = [intent.velocity.vx_m_s, intent.velocity.vy_m_s, intent.velocity.wz_rad_s, intent.height_offset_m];
+        let [x, y, w, height]: [f64; 4] = core::array::from_fn(|i| {
             if link && max[i] > 0.0 {
                 (v[i] / max[i]).clamp(-1.0, 1.0)
             } else {
                 0.0
             }
         });
-        Self { link, mode: intent.mode, axes }
+        Self { link, mode: intent.mode, axes: [x, y, w], height }
     }
 }
 
@@ -132,7 +134,7 @@ impl StartGate {
 /// 受信中のプロポ。
 pub(crate) struct Sbus {
     pub(crate) pilot: SbusPilot,
-    max: [f64; 3],
+    max: [f64; 4],
 }
 
 impl Sbus {
@@ -140,7 +142,7 @@ impl Sbus {
     pub(crate) fn connect(cfg: &AppConfig, map: &PortMap) -> Result<Self, String> {
         Ok(Self {
             pilot: SbusPilot::connect_with(cfg, map, false)?,
-            max: [cfg.gait.max_vx_m_s, cfg.gait.max_vy_m_s, cfg.gait.max_wz_rad_s],
+            max: [cfg.gait.max_vx_m_s, cfg.gait.max_vy_m_s, cfg.gait.max_wz_rad_s, cfg.gait.height_range_m],
         })
     }
 
@@ -220,6 +222,11 @@ impl Operator {
         self.arb.decide(s.as_ref(), &pad, &self.clamp)
     }
 
+    /// 高さのスティック（−1..1）。プロポが無いか、リンクが切れていれば `None`（= 今の高さのまま）。
+    pub(crate) fn height(&self) -> Option<f64> {
+        self.last.filter(|s| s.link).map(|s| s.height)
+    }
+
     /// 状態表示の断片。
     pub(crate) fn status(&self) -> String {
         match &self.last {
@@ -277,7 +284,7 @@ mod tests {
         Arc::new(|c| [c[0].clamp(-0.4, 0.6), c[1].clamp(-0.3, 0.3), c[2].clamp(-1.0, 1.0)])
     }
     fn sb(link: bool, mode: ModeRequest, axes: [f64; 3]) -> SbusIn {
-        SbusIn { link, mode, axes }
+        SbusIn { link, mode, axes, height: 0.0 }
     }
     fn held() -> PadOut {
         PadOut { cmd: PAD, enable: true }
@@ -373,7 +380,7 @@ mod tests {
     fn profile_mapping_reaches_policy_range() {
         let cfg = AppConfig::load("robots/namiashi.toml").unwrap();
         let t = cfg.teleop.clone();
-        let max = [cfg.gait.max_vx_m_s, cfg.gait.max_vy_m_s, cfg.gait.max_wz_rad_s];
+        let max = [cfg.gait.max_vx_m_s, cfg.gait.max_vy_m_s, cfg.gait.max_wz_rad_s, cfg.gait.height_range_m];
         let mut teleop = Teleop::new(t.clone(), &cfg.gait, &cfg.hardware.serial().unwrap().arm);
         let mut st = SbusState {
             channels: [992; 16],
@@ -398,6 +405,12 @@ mod tests {
             // 不感帯（プロファイル）の中はちょうど 0 = 中立扱い
             s.channels[ax.channel - 1] = ax.raw_center + 20;
             assert_eq!(read(&s, true).axes, [0.0; 3]);
+        }
+        for (raw, want) in [(t.height.raw_min, -1.0), (t.height.raw_max, 1.0)] {
+            let mut s = st;
+            s.channels[t.height.channel - 1] = raw;
+            let got = read(&s, true);
+            assert!((got.height - want).abs() < 1e-9 && got.axes == [0.0; 3], "{got:?}");
         }
         let mut s = st;
         s.channels[t.vx.channel - 1] = t.vx.raw_max;

@@ -107,6 +107,8 @@ pub(crate) struct Args {
     /// `--contract nrl` の高さ指令つき（T26〜、観測 232）だけ: 胴体の高さの目標 [m]（足先から、学習の範囲 0.12〜0.245
     /// にクランプ）。省略で立位（MODEL.nrl.json の height_cmd.stand）。
     pub height: Option<f64>,
+    /// プロポの高さのスティックをいっぱいに下げたときの高さ [m]。省略で高さは固定。
+    pub height_min: Option<f64>,
     /// 目標角の一次の均し（1 = なし）。毎 tick `出力 += smooth·(方策の目標 − 出力)`。
     /// 指令 0 で残る 1 tick ごとの震え（約 24 Hz）を抑えるため。前回の行動として方策に返すのは均す前の値。
     pub smooth: f64,
@@ -137,7 +139,7 @@ fn usage() -> String {
      \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--vx-back-max V] [--low-voltage V] [--vy-max V] [--duration S] [--hold]\n\
      \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
      \x20  [--sbus] [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
-     \x20  nrl の高さ指令つきだけ: [--height 0.245]\n\
+     \x20  nrl の高さ指令つきだけ: [--height 0.245] [--height-min 0.16]（プロポの CH3 を下げるとここまで低くなる）\n\
      \x20  目標角を均す: [--smooth 0.2..1]（1 = なし）\n\
      \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4]"
         .into()
@@ -175,6 +177,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         heading_hold: None,
         heading_hold_turn: false,
         height: None,
+        height_min: None,
         smooth: 1.0,
     };
     let mut it = args.iter();
@@ -239,6 +242,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                     return Err(format!("--smooth は 0.2〜1（{}）", out.smooth));
                 }
             }
+            "--height-min" => out.height_min = Some(num(&mut it, "--height-min")?),
             "--height" => out.height = Some(num(&mut it, "--height")?),
             "-h" | "--help" => return Err(usage()),
             other => return Err(format!("知らないオプション: {other}\n{}", usage())),
@@ -256,7 +260,10 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
     if !out.gamepad && out.gamepad_device.is_some() {
         return Err("--gamepad-device には --gamepad も要ります".into());
     }
-    if out.height.is_some() && out.contract != Contract::Nrl {
+    if out.height_min.is_some() && !out.sbus {
+        return Err("--height-min はプロポ（--sbus）の CH3 で使います".into());
+    }
+    if (out.height.is_some() || out.height_min.is_some()) && out.contract != Contract::Nrl {
         return Err("--height は --contract nrl（高さ指令つきの方策）だけです".into());
     }
     if out.wz_max.is_nan() {
@@ -271,7 +278,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
 }
 
 /// `--record`: 1 tick 1 行の CSV。列は t, cmd(3), q_des(12, Isaac 型順),
-/// q(12), dq(12), rpy(3), gyro(3), tau(12), temp(12), vbus, fault。実機の内蔵位置ループの応答（指令 → 実測の
+/// q(12), dq(12), rpy(3), gyro(3), tau(12), temp(12), vbus, fault, cmd_h。実機の内蔵位置ループの応答（指令 → 実測の
 /// 遅れ・追従幅）と、熱・電力（トルク・モータ温度・電源電圧）を後から当てはめるための生データ。
 /// tau・temp・vbus はドライバが返すときだけ入り、返さなければ空欄。vbus は読めた軸の平均、
 /// fault は 12 軸の異常ビットの OR。書けなければ止めずに警告。
@@ -296,7 +303,7 @@ impl Recorder {
                 head.push_str(&format!(",{pre}{i}"));
             }
         }
-        head.push_str(",vbus,fault\n");
+        head.push_str(",vbus,fault,cmd_h\n");
         w.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
         Ok(Self { w, n: 0 })
     }
@@ -309,6 +316,7 @@ impl Recorder {
         inp: &NamiashiObsInput,
         rpy: [f64; 3],
         obs: &Observation,
+        height: Option<f64>,
     ) {
         let mut line = format!("{t:.3},{:.4},{:.4},{:.4}", cmd[0], cmd[1], cmd[2]);
         for v in q_des.iter().chain(inp.joint_q_isaac.iter()).chain(inp.joint_dq_isaac.iter()) {
@@ -328,7 +336,10 @@ impl Recorder {
             Some(x) => line.push_str(&format!(",{x:.3}")),
             None => line.push(','),
         }
-        line.push_str(&format!(",{fault}"));
+        line.push_str(&format!(",{fault},"));
+        if let Some(h) = height {
+            line.push_str(&format!("{h:.4}"));
+        }
         line.push('\n');
         if self.w.write_all(line.as_bytes()).is_ok() {
             self.n += 1;
@@ -552,6 +563,14 @@ impl Controller {
         }
     }
 
+    /// 高さの指令（高さ指令つきの方策だけ）。
+    pub(crate) fn height(&self) -> Option<f64> {
+        match self {
+            Controller::Ref(_) => None,
+            Controller::Nrl(c) => c.height(),
+        }
+    }
+
     /// 状態表示の追記（nrl: ランプ後の指令と歩容の位相）。
     pub(crate) fn status(&self) -> String {
         match self {
@@ -569,6 +588,24 @@ impl Controller {
             Controller::Ref(c) => c.tick(inp, cmd),
             Controller::Nrl(c) => c.tick(inp, cmd),
         }
+    }
+}
+
+/// 高さのスティックで目標の高さが動く速さ [m/s]。
+const HEIGHT_RATE_M_S: f64 = 0.1;
+
+/// 高さのスティック → 高さの目標。中立から上は `top`、下げるほど `min` へ。
+struct HeightStick {
+    top: f64,
+    min: f64,
+    now: f64,
+}
+
+impl HeightStick {
+    fn step(&mut self, stick: f64, dt: f64) -> f64 {
+        let goal = self.top + stick.clamp(-1.0, 0.0) * (self.top - self.min);
+        self.now += (goal - self.now).clamp(-HEIGHT_RATE_M_S * dt, HEIGHT_RATE_M_S * dt);
+        self.now
     }
 }
 
@@ -879,6 +916,14 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
 
     // 終了操作・時間切れ・過熱では、踏み替えの途中から下ろすとふらつく。速度 0 が SETTLE_TICKS 続いてから抜ける。
     let mut ending = false;
+    let mut height = match (a.height_min, &mut ctl) {
+        (Some(min), Controller::Nrl(c)) => {
+            let (min, top) = (c.set_height_target(min)?, c.set_height_target(a.height.unwrap_or(f64::MAX))?);
+            eprintln!("policy: 高さ — CH3 中立以上 = {top:.3} m、いっぱい下 = {min:.3} m\r");
+            Some(HeightStick { top, min: min.min(top), now: top })
+        }
+        _ => None,
+    };
     let mut low_v = a.low_voltage.map(crate::soft_stop::LowVoltage::new);
     let mut still: u32 = 0;
     // 端末でなければ（サービスのログ）10 秒に 1 行にする。
@@ -910,6 +955,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             Some(Action::Drive(c)) => c,
             None => *cmd_shared.lock().unwrap(),
         };
+        // リンクが切れたら今の高さのまま。終わるときは元の高さへ戻す。
+        let stick = if ending { Some(0.0) } else { op.as_ref().and_then(Operator::height) };
+        if let (Some(hs), Some(x), Controller::Nrl(c)) = (height.as_mut(), stick, &mut ctl) {
+            c.set_height_target(hs.step(x, CONTROL_DT))?;
+        }
         let cmd_user = if ending { [0.0; 3] } else { cmd_user };
         still = if cmd_user == [0.0; 3] { still.saturating_add(1) } else { 0 };
         let cmd_now = match servo.as_mut() {
@@ -946,7 +996,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 if let Some(r) = rec.as_mut() {
                     let rpy = obs.imu.map(|i| i.rpy_rad).unwrap_or([0.0; 3]);
                     let q_des = if a.hold { default_isaac } else { held };
-                    r.row(run_start.elapsed().as_secs_f64(), cmd_now, &q_des, &inp, rpy, &obs);
+                    r.row(run_start.elapsed().as_secs_f64(), cmd_now, &q_des, &inp, rpy, &obs, ctl.height());
                 }
             }
             Err(e) => {
@@ -1090,6 +1140,22 @@ mod relax_tests {
         fn exchange(&mut self, _: &Command, _: &mut Observation) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn height_stick_lowers_slowly_and_never_rises_above_top() {
+        let mut h = HeightStick { top: 0.245, min: 0.16, now: 0.245 };
+        assert_eq!(h.step(0.0, CONTROL_DT), 0.245);
+        assert_eq!(h.step(1.0, CONTROL_DT), 0.245, "中立より上でも高くならない");
+        assert!((h.step(-1.0, CONTROL_DT) - 0.243).abs() < 1e-12, "0.1 m/s を超えて動かない");
+        for _ in 0..100 {
+            h.step(-1.0, CONTROL_DT);
+        }
+        assert!((h.now - 0.16).abs() < 1e-12);
+        for _ in 0..100 {
+            h.step(-0.5, CONTROL_DT);
+        }
+        assert!((h.now - 0.2025).abs() < 1e-12);
     }
 
     #[test]
