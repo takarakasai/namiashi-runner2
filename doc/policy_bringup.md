@@ -157,11 +157,15 @@ cargo run --release -- policy --contract nrl --model MODEL.onnx --keys --vx-max 
       --misa sim/tests/fixtures/namiashi/namiashi_meas.misa --vx 0.4 --duration 15 --delay 4
   ```
 
-### ゲームパッドで操縦する（`--gamepad`、8BitDo Ultimate 2C Bluetooth）
+### ゲームパッドで操縦する（`--gamepad`、DualSense）
 
-`--keys` の代わり。`src/gamepad.rs`。カーネルに `hid-nintendo` が要る（SBC の 5.15 には無く、5.16 のソースからビルド）。
-割り当ては `--gamepad-map xbox`（開発 PC の hid-nintendo で前・左・左旋回・L1・＋ を実物確認）。
-Bluetooth の電源断はカーネルが気付くまで約 20 秒かかるので、IMU デバイスのデータが 300 ms 途絶えたら速度 0 にする。
+`--keys` の代わり。`src/gamepad.rs`。**SBC では DualSense + `--gamepad-map dualsense`**（追加ドライバ不要、実物で確認済み 2026-12-25）。
+Bluetooth の電源断はカーネルが気付くまで約 20 秒かかり、その間は許可ボタンが押されたまま残る。そこでデータが 300 ms 途絶えたら
+速度 0 にする。DualSense ではアダプタの受信数を見るので、**SBC につなぐ Bluetooth 機器はパッド 1 台だけ**にする。
+
+8BitDo Ultimate 2C Bluetooth は SBC（カーネル 5.15、AIC8800）では入力が届かず断念。開発 PC（7.0、hid-nintendo）では
+`--gamepad-map xbox` の並びで動く。
+
 最初に必ず `gamepad` で並びを確かめる。
 
 SBC の準備（1 回だけ、要 sudo）:
@@ -181,12 +185,12 @@ bluetoothctl                        # power on / agent on / default-agent / scan
 ./target/release/namiashi-run policy --contract nrl --model MODEL.onnx --gamepad --vx-max 0.15 --wz-max 0.3 --hold
 ```
 
-| 操作 | 既定（`switch`） | `xbox` |
-|---|---|---|
-| 前後 / 左右 | 左スティック（ABS_Y / ABS_X） | 同じ |
-| 旋回 | 右スティック左右（ABS_RX） | 同じ |
-| 許可（押している間だけ動く） | BTN_TL（推定では ZL） | BTN_TL（L） |
-| 終了（立位に戻して脱力） | BTN_TR2（推定では ＋） | BTN_START（＋） |
+| 操作 | 既定（`switch`、推定） | `xbox`（hid-nintendo） | `dualsense`（hid-generic） |
+|---|---|---|---|
+| 前後 / 左右 | 左スティック（ABS_Y / ABS_X） | 同じ | 同じ |
+| 旋回 | 右スティック左右（ABS_RX） | 同じ | 右スティック左右（ABS_Z） |
+| 許可（押している間だけ動く） | BTN_TL（推定では ZL） | BTN_TL（L） | BTN_WEST（L1） |
+| 終了（立位に戻して脱力） | BTN_TR2（推定では ＋） | BTN_START（＋） | BTN_TR2（OPTIONS） |
 
 違っていれば `--gamepad-map vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,enable=BTN_TL,quit=BTN_START` のように書く
 （`-` は向きの反転、書かない項目は `switch` のまま）。`gamepad` の表示で、前・左・左旋回が + になるのが正しい向き。
