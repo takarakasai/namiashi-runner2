@@ -1,8 +1,10 @@
 #!/bin/bash
-# ゲインを 12 軸に書いて確かめてから T22 を動かす。追加の引数はそのまま policy に渡す。
+# 原点とゲインの支度（prepare）をしてから T22 を動かす。支度が済まなければ脚は動かない。
+# 追加の引数はそのまま policy に渡す。
 # 操縦: 既定はキーボード。--gamepad か --sbus を付けるとそちらになる。
 cd "$(dirname "$(readlink -f "$0")")/.." || exit 1
-R=robots/namiashi_lw1.toml
+R=robots/namiashi_lw1.toml          # 校正値
+RUN=robots/namiashi_lw1.run.toml    # prepare が書く、今回の電源投入での原点入り
 in=(--keys)
 for a in "$@"; do case "$a" in --gamepad|--sbus) in=();; esac; done
 for a in "$@"; do [ "$a" = --gamepad ] && in=(--gamepad-map dualsense); done
@@ -15,7 +17,8 @@ for a in "$@"; do
 done
 set -- "${args[@]}"
 pkill -x pose_web && sleep 1
-echo "== ゲインを書いて確認します（約 1 秒、モータは動きません）"
-./target/release/examples/set_gains --robot $R --pos 30 --hip-thigh-speed 10 --calf-speed 3 || { echo "中止しました。方策は動かしていません"; exit 1; }
+echo "== 原点とゲインを確認します（モータは動きません）"
+./target/release/namiashi-run prepare --robot $R --encoder-zero robots/namiashi_lw1.encoder_zero.txt --out $RUN \
+  --pos 30 --hip-thigh-speed 10 --calf-speed 3 || { echo "中止しました。方策は動かしていません"; exit 1; }
 echo "== まもなく脚が動きます"
-exec ./target/release/namiashi-run policy --robot $R --contract nrl --model policies/nrl/t22_s1_lw1/model_1499.onnx "${in[@]}" "$@"
+exec ./target/release/namiashi-run policy --robot $RUN --require-prepared --contract nrl --model policies/nrl/t22_s1_lw1/model_1499.onnx "${in[@]}" "$@"

@@ -136,7 +136,7 @@ default_max_speed_rad_s = 8.0
 max_target_rate_rad_s = 6.0
 status_interval_ms = 1000
 # 位置ループのゲイン。接続のたびに RAM へ書く（電源を切ると既定の 100 / 100 に戻る）。
-# **速度ループはここに書けない。** 方策の前に examples/set_gains で 股・腿 10/0、膝 3/0 を書くこと
+# **速度ループはここに書けない。** 方策の前に `namiashi-run prepare` で 股・腿 10/0、膝 3/0 を書くこと
 # （既定の 40/14 では学習側モデルの数十倍硬い）。5 deg ステップで選んだ値（2026-12-24、FL 脚）。
 position_pid = { kp = 30, ki = 0, kd = 0 }
 

@@ -20,7 +20,7 @@
 //! モータが 70 ℃ になったら通常の終了に入る。通常の終了は立位 → 伏せと下ろしてから脱力（`soft_stop`）。**初回はベンチで脚を浮かせて**、
 //! 内蔵ループの応答を確認してから床に下ろす（doc/ の立ち上げ手順）。
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,6 +31,7 @@ use misa_policy_runner::namiashi::{
 };
 use misa_policy_runner::OnnxPolicy;
 use misa_runner::misa_core::{AxisCommand, AxisId, Command, ControlMode, Observation, Plant};
+use misa_runner::misa_hal::legs::BusRequest;
 use misa_runner::misa_hal::ch348::PortMap;
 use misa_runner::runner::{start_serial, RunOptions};
 use misa_runner::AppConfig;
@@ -87,6 +88,8 @@ pub(crate) struct Args {
     pub delay_substeps: usize,
     /// 毎 tick の指令・実測を CSV に落とす（実機のステップ応答・現物合わせ用）。
     pub record: Option<String>,
+    /// 立つ直前に、`prepare` で書いたゲインが残っているか確かめる。
+    pub require_prepared: bool,
     /// PI 方位保持（misa-policy-runner `heading::HeadingServo`）。方策の前進時
     /// ヨー偏り（v24 系で −0.04〜−0.08 rad/s、報酬では消えなかった）を IMU
     /// ヨーで閉じる。`--heading-hold KP KI`（Go2 実績 2 0.5）。
@@ -160,6 +163,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         friction: None,
         delay_substeps: 0,
         record: None,
+        require_prepared: false,
         heading_hold: None,
         heading_hold_turn: false,
         height: None,
@@ -208,6 +212,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
             "--kv" => out.kv = num(&mut it, "--kv")?,
             "--friction" => out.friction = Some(num(&mut it, "--friction")?),
             "--delay" => out.delay_substeps = num(&mut it, "--delay")? as usize,
+            "--require-prepared" => out.require_prepared = true,
             "--record" => out.record = Some(val(&mut it, "--record")?.to_string()),
             "--heading-hold" => {
                 let kp = num(&mut it, "--heading-hold KP")?;
@@ -718,6 +723,25 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         }
     }
 
+    // CH5 を待つ間にモータ電源だけが入れ直されると、原点が無効のまま立ってしまう。
+    if a.require_prepared {
+        let legs = &plant.hw().legs;
+        legs.request_all(BusRequest::ReadPid).map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_millis(300));
+        let t0 = Instant::now();
+        let read = || legs.buses().iter().flat_map(|b| b.pids()).collect::<Option<Vec<_>>>();
+        while read().is_none() && t0.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        match read() {
+            None => return Err("モータのゲインを読めません（モータ電源と配線を確認）".into()),
+            Some(p) if p.iter().any(crate::prepare::is_default_speed) => {
+                return Err("モータ電源が入れ直されています。支度（prepare）からやり直します".into())
+            }
+            Some(_) => {}
+        }
+    }
+
     plant.arm()?;
     // 脱力のまま数周期回して 12 軸と IMU を読む。
     for _ in 0..5 {
@@ -834,6 +858,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     // 終了操作・時間切れ・過熱では、踏み替えの途中から下ろすとふらつく。速度 0 が SETTLE_TICKS 続いてから抜ける。
     let mut ending = false;
     let mut still: u32 = 0;
+    // 端末でなければ（サービスのログ）10 秒に 1 行にする。
+    let (status_every, status_end) = if std::io::stderr().is_terminal() { (0.5, "   ") } else { (10.0, "\n") };
     while !relax {
         let timeout = a.duration.is_some_and(|d| run_start.elapsed().as_secs_f64() >= d);
         if !ending && (timeout || quit.load(Ordering::Relaxed)) {
@@ -908,10 +934,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         write_leg_targets(&mut cmd, &target, 0.0, 0.0, max_speed);
         sleep_until_next(&mut tick);
 
-        if status.elapsed().as_secs_f64() > 0.5 {
+        if status.elapsed().as_secs_f64() > status_every {
             let imu = obs.imu.unwrap_or_default();
             eprint!(
-                "\rpolicy: t={:6.1}s cmd=({:+.2},{:+.2},{:+.2}) {}rpy=({:+.2},{:+.2}) gyro_z={:+.2} {}   ",
+                "\rpolicy: t={:6.1}s cmd=({:+.2},{:+.2},{:+.2}) {}rpy=({:+.2},{:+.2}) gyro_z={:+.2} {}{status_end}",
                 ctl.gait_time_s(),
                 cmd_now[0],
                 cmd_now[1],

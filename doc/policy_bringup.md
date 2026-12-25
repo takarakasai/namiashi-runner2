@@ -236,8 +236,15 @@ bluetoothctl                        # power on / agent on / default-agent / scan
 
 ### 実機の起動: `scripts/run_policy.sh`
 
-ゲインはモータの RAM にしか無く、電源を切ると硬い既定値に戻る。このスクリプトは毎回 12 軸に書いて読み直し、
-そろわなければ方策を動かさない。先に `cargo build --release --bin namiashi-run --example set_gains`。
+先に `cargo build --release --bin namiashi-run`。スクリプトは毎回 `namiashi-run prepare` を通し、済まなければ方策を動かさない。
+
+- **ゲイン**: モータの RAM にしか無く、電源を切ると硬い既定値（速度 40/14）に戻る。12 軸に書いて読み直す。
+- **原点**: 速度ゲインが既定なら電源が入れ直されたとみなし、ロータの絶対角と `robots/namiashi_lw1.encoder_zero.txt` から
+  今の関節角を出して原点にする。伏せ姿勢から股・腿 6°、膝 5°、胴体の傾き 4° を超えていたら立たない。`calib clear-multiturn` は不要。
+  結果は `robots/namiashi_lw1.run.toml`（追跡しない）。**`calib` や `pose_web` もこちらを `--robot` に渡す。**
+- 脚が 1 回転（股・腿で 36°）ずれた姿勢は絶対角だけでは見分けられない。**左右の脚を開いた伏せ姿勢で電源を入れる。**
+
+電源投入だけで待ち受けるサービスは `doc/namiashi-policy.service`。
 
 ```sh
 scripts/run_policy.sh --gamepad --vx-max 0.2 --vy-max 0 --wz-max 0.5 --smooth 0.5 --heading-hold 2 0.5 --duration 60 --record ~/walk.csv
