@@ -41,8 +41,8 @@ use crate::operator::{Action, Operator};
 pub(crate) const CONTROL_DT: f64 = 0.02;
 /// 実測姿勢 → 立位のランプ [s]。
 const RAMP_SECS: f64 = 2.0;
-/// 傾きの即時脱力 [rad]。
-const TILT_ABORT_RAD: f64 = 45.0_f64.to_radians();
+/// 傾きの中断 [rad]。速度 0 のブレーキで沈めてから脱力する。
+pub(crate) const TILT_ABORT_RAD: f64 = 45.0_f64.to_radians();
 /// 観測欠損・推論失敗がこれだけ連続したら中断。
 const MAX_CONSECUTIVE_FAULTS: u32 = 10;
 /// 運用の既定 |wz| 上限（契約世代ごと）。
@@ -790,6 +790,16 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     // 立ち上がりの途中で止めたら、立位まで行かずにその場で脱力する。
     if relax || quit.load(Ordering::Relaxed) {
         eprintln!("\r\npolicy: 立ち上がりを中止しました。脱力します\r");
+        if !relax {
+            crate::soft_stop::brake(
+                &mut plant.plant,
+                &mut cmd,
+                &mut obs,
+                crate::soft_stop::BRAKE_SECS,
+                &mut || op.as_mut().is_some_and(|o| o.poll() == Action::Relax),
+                &mut || sleep_until_next(&mut tick),
+            );
+        }
         drop(plant);
         if let Some(h) = kb {
             let _ = h.join();
@@ -914,8 +924,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         eprintln!("\r\npolicy: --record {} 行を書きました\r", n);
     }
 
-    // ── C: 終了。中断は即脱力、通常終了は立位へ戻してから脱力 ──
+    // ── C: 終了。中断はブレーキで沈めてから、通常終了は立位 → 伏せと下ろしてから脱力。CH5 だけは即脱力 ──
+    let mut wait = || sleep_until_next(&mut tick);
     if let Some(msg) = abort {
+        let mut cancel = || op.as_mut().is_some_and(|o| o.poll() == Action::Relax);
+        crate::soft_stop::brake(&mut plant.plant, &mut cmd, &mut obs, crate::soft_stop::BRAKE_SECS, &mut cancel, &mut wait);
         plant.disarm()?;
         if let Some(h) = kb {
             let _ = h.join();
@@ -926,20 +939,36 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         eprintln!("\r\npolicy: CH5 が脱力です。脱力して終了します\r");
         return plant.disarm();
     }
-    eprintln!("\r\npolicy: 立位へ戻して脱力します\r");
+    let prone = crate::soft_stop::prone_pose(&cfg);
+    eprintln!(
+        "\r\npolicy: 立位へ戻し、{}から脱力します\r",
+        if prone.is_some() { "伏せまで下ろして" } else { "ブレーキで沈めて" }
+    );
     let (inp_end, _) = obs_input(&obs)?;
     let from = inp_end.joint_q_isaac;
     let down_n = (1.0 / CONTROL_DT) as u64;
+    let mut relax = false;
+    let mut cancel = || {
+        relax = relax || op.as_mut().is_some_and(|o| o.poll() == Action::Relax);
+        relax
+    };
     for i in 0..=down_n {
-        if op.as_mut().is_some_and(|o| o.poll() == Action::Relax) {
+        if cancel() {
             break;
         }
         let p = i as f64 / down_n as f64;
         let q: [f64; 12] = core::array::from_fn(|j| (1.0 - p) * from[j] + p * default_isaac[j]);
         write_leg_targets(&mut cmd, &q, 0.0, 0.0, max_speed);
         plant.exchange(&cmd, &mut obs)?;
-        sleep_until_next(&mut tick);
+        wait();
     }
+    let mut lowered = false;
+    if let Some(prone) = prone {
+        let gains = (0.0, 0.0, max_speed);
+        lowered = crate::soft_stop::lower(&mut plant.plant, &mut cmd, &mut obs, &prone, gains, &mut cancel, &mut wait)?;
+    }
+    let secs = if lowered { crate::soft_stop::SETTLE_SECS } else { crate::soft_stop::BRAKE_SECS };
+    crate::soft_stop::brake(&mut plant.plant, &mut cmd, &mut obs, secs, &mut cancel, &mut wait);
     plant.disarm()?;
     if let Some(h) = kb {
         let _ = h.join();
