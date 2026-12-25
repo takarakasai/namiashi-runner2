@@ -1,7 +1,7 @@
 //! `policy` の操縦入力をまとめる: S.BUS プロポ（`--sbus`）とゲームパッド（`--gamepad`）の調停。
 //!
 //! 規則（[`Arbiter::decide`]、純粋関数）:
-//! 1. リンクが生きているプロポの CH5（`teleop.mode`）が常に優先。脱力はゲームパッドの操作中でも即座に効く。
+//! 1. リンクが生きているプロポの CH5（`teleop.mode`）が常に優先。脱力はゲームパッドの操作中でも効く（ブレーキで沈めてから力を抜く）。
 //! 2. CH5 が歩行でなければ速度 0（方策は回したまま立つ）。
 //! 3. 歩行なら、プロポのスティックが中立から外れていればプロポ、中立ならゲームパッド。**足し合わせない。**
 //! 4. S.BUS が切れたら（failsafe / frame lost / timeout）プロポの速度は 0、CH5 は最後の値のまま。
@@ -187,7 +187,7 @@ impl Operator {
             threads.push(crate::gamepad::spawn(p, out.clone(), quit.clone(), clamp.clone()));
         }
         if sbus.is_some() {
-            eprintln!("policy: S.BUS — CH5 脱力 = 即脱力して終了 / 初期姿勢 = 速度 0 / 歩行 = スティックで操縦\r");
+            eprintln!("policy: S.BUS — CH5 脱力 = ブレーキで沈めて脱力・終了 / 初期姿勢 = 速度 0 / 歩行 = スティックで操縦\r");
         }
         Self { arb: Arbiter::default(), sbus, pad: out, clamp, quit, threads, last: None }
     }

@@ -16,8 +16,8 @@
 //! IMU・マルチターン原点・12 軸の初回読み出し・電源投入後 1 回の原点張り直し）
 //! を通してから、実測姿勢 → 立位へ 2 s でランプし、方策に渡す。
 //!
-//! 安全: 傾き 45° で即脱力、観測の欠損・推論失敗が連続したら中断、
-//! 終了時は立位へ 1 s で戻してから脱力。**初回はベンチで脚を浮かせて**、
+//! 安全: 傾き 45°・観測の欠損や推論失敗の連続・CH5 の脱力では、ブレーキで沈めてから脱力。
+//! 通常の終了は立位 → 伏せと下ろしてから脱力（`soft_stop`）。**初回はベンチで脚を浮かせて**、
 //! 内蔵ループの応答を確認してから床に下ろす（doc/ の立ち上げ手順）。
 
 use std::io::Write as _;
@@ -761,7 +761,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     };
 
     // ── A: 実測姿勢 → 立位へランプ ──
-    eprintln!("policy: 立位へ {RAMP_SECS} s でランプします（q / Ctrl-C でその場で脱力）\r");
+    eprintln!("policy: 立位へ {RAMP_SECS} s でランプします（q / Ctrl-C でその場から沈めて脱力）\r");
     let ramp_n = (RAMP_SECS / CONTROL_DT) as u64;
     // ランプ中も CH5 の脱力と終了操作を見る。
     let mut relax = false;
@@ -787,19 +787,16 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         sleep_until_next(&mut tick);
     }
 
-    // 立ち上がりの途中で止めたら、立位まで行かずにその場で脱力する。
+    // 立ち上がりの途中で止めたら、立位まで行かずにその場から沈めて脱力する。
     if relax || quit.load(Ordering::Relaxed) {
-        eprintln!("\r\npolicy: 立ち上がりを中止しました。脱力します\r");
-        if !relax {
-            crate::soft_stop::brake(
-                &mut plant.plant,
-                &mut cmd,
-                &mut obs,
-                crate::soft_stop::BRAKE_SECS,
-                &mut || op.as_mut().is_some_and(|o| o.poll() == Action::Relax),
-                &mut || sleep_until_next(&mut tick),
-            );
-        }
+        eprintln!("\r\npolicy: 立ち上がりを中止しました。ブレーキで沈めてから脱力します\r");
+        crate::soft_stop::brake(
+            &mut plant.plant,
+            &mut cmd,
+            &mut obs,
+            crate::soft_stop::BRAKE_SECS,
+            &mut || sleep_until_next(&mut tick),
+        );
         drop(plant);
         if let Some(h) = kb {
             let _ = h.join();
@@ -924,20 +921,18 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         eprintln!("\r\npolicy: --record {} 行を書きました\r", n);
     }
 
-    // ── C: 終了。中断はブレーキで沈めてから、通常終了は立位 → 伏せと下ろしてから脱力。CH5 だけは即脱力 ──
+    // ── C: 終了。中断と CH5 はブレーキで沈めてから、通常終了は立位 → 伏せと下ろしてから脱力 ──
     let mut wait = || sleep_until_next(&mut tick);
-    if let Some(msg) = abort {
-        let mut cancel = || op.as_mut().is_some_and(|o| o.poll() == Action::Relax);
-        crate::soft_stop::brake(&mut plant.plant, &mut cmd, &mut obs, crate::soft_stop::BRAKE_SECS, &mut cancel, &mut wait);
+    if abort.is_some() || relax {
+        if relax {
+            eprintln!("\r\npolicy: CH5 が脱力です。ブレーキで沈めてから脱力します\r");
+        }
+        crate::soft_stop::brake(&mut plant.plant, &mut cmd, &mut obs, crate::soft_stop::BRAKE_SECS, &mut wait);
         plant.disarm()?;
         if let Some(h) = kb {
             let _ = h.join();
         }
-        return Err(msg);
-    }
-    if relax {
-        eprintln!("\r\npolicy: CH5 が脱力です。脱力して終了します\r");
-        return plant.disarm();
+        return abort.map_or(Ok(()), Err);
     }
     let prone = crate::soft_stop::prone_pose(&cfg);
     eprintln!(
@@ -947,6 +942,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let (inp_end, _) = obs_input(&obs)?;
     let from = inp_end.joint_q_isaac;
     let down_n = (1.0 / CONTROL_DT) as u64;
+    // 下ろす途中で CH5 が脱力になったら、下ろすのをやめてその場からブレーキで沈める。
     let mut relax = false;
     let mut cancel = || {
         relax = relax || op.as_mut().is_some_and(|o| o.poll() == Action::Relax);
@@ -968,7 +964,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         lowered = crate::soft_stop::lower(&mut plant.plant, &mut cmd, &mut obs, &prone, gains, &mut cancel, &mut wait)?;
     }
     let secs = if lowered { crate::soft_stop::SETTLE_SECS } else { crate::soft_stop::BRAKE_SECS };
-    crate::soft_stop::brake(&mut plant.plant, &mut cmd, &mut obs, secs, &mut cancel, &mut wait);
+    crate::soft_stop::brake(&mut plant.plant, &mut cmd, &mut obs, secs, &mut wait);
     plant.disarm()?;
     if let Some(h) = kb {
         let _ = h.join();

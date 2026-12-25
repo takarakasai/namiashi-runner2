@@ -2,7 +2,8 @@
 //!
 //! - [`lower`]: 位置指令で伏せ姿勢までゆっくり下ろす（通常の終了）。
 //! - [`brake`]: 速度 0 を指令する。モータの速度ループが P だけなら、関節の速さに比例した
-//!   抵抗 = 粘性ダンピングになる。目標角が無いので、倒れた姿勢でも無理に動かさない（中断）。
+//!   抵抗 = 粘性ダンピングになる。目標角が無いので、倒れた姿勢でも無理に動かさない（中断・CH5）。
+//!   途中では打ち切れない。すぐ力を抜くにはモータ電源を切る。
 //!
 //! **どちらも脱力はしない。** 最後の `disarm` は呼び手が必ず行う。
 
@@ -83,7 +84,6 @@ pub(crate) fn brake(
     cmd: &mut Command,
     obs: &mut Observation,
     secs: f64,
-    cancel: &mut dyn FnMut() -> bool,
     wait: &mut dyn FnMut(),
 ) {
     for i in 0..12 {
@@ -99,9 +99,6 @@ pub(crate) fn brake(
         }
     }
     for _ in 0..(secs / CONTROL_DT) as u64 {
-        if cancel() {
-            break;
-        }
         let _ = plant.exchange(cmd, obs);
         wait();
     }
@@ -188,7 +185,17 @@ mod tests {
                     p.exchange(&cmd, &mut obs).unwrap();
                 }
             }
-            "brake" => brake(&mut p, &mut cmd, &mut obs, BRAKE_SECS, &mut no, &mut nop),
+            "brake" => brake(&mut p, &mut cmd, &mut obs, BRAKE_SECS, &mut nop),
+            // 下ろす途中で CH5 を脱力にした。
+            "cancelled" => {
+                let mut k = 0;
+                let mut ch5 = || {
+                    k += 1;
+                    k > 40
+                };
+                assert!(!lower(&mut p, &mut cmd, &mut obs, &PRONE, (31.0, 1.04, 0.0), &mut ch5, &mut nop).unwrap());
+                brake(&mut p, &mut cmd, &mut obs, BRAKE_SECS, &mut nop);
+            }
             _ => assert!(lower(&mut p, &mut cmd, &mut obs, &PRONE, (31.0, 1.04, 0.0), &mut no, &mut nop).unwrap()),
         }
         (p.v, p.z)
@@ -197,7 +204,9 @@ mod tests {
     #[test]
     fn soft_endings_are_slower_than_going_limp() {
         let (limp, brake, lower) = (drop_from_stand("limp"), drop_from_stand("brake"), drop_from_stand("lower"));
-        eprintln!("下がる最大の速さ / 最後の高さ: 脱力 {limp:?} ブレーキ {brake:?} 下ろす {lower:?}");
+        let cancelled = drop_from_stand("cancelled");
+        assert!(cancelled.0 < 0.6 * limp.0 && cancelled.1 < 0.08, "{cancelled:?} {limp:?}");
+        eprintln!("下がる最大の速さ / 最後の高さ: 脱力 {limp:?} ブレーキ {brake:?} 下ろす {lower:?} 途中で CH5 {cancelled:?}");
         assert!(brake.0 < 0.6 * limp.0, "{brake:?} {limp:?}");
         assert!(lower.0 < 0.6 * limp.0, "{lower:?} {limp:?}");
         // 残った高さは最後に自由落下する。
