@@ -120,7 +120,7 @@ cargo run --release -- policy --contract nrl --model MODEL.onnx --keys --vx-max 
   関節角 − 既定 / 関節速度 / 前回の行動、古い順に 5 フレーム、最後に (sin 2πφ, cos 2πφ)。
 - リズム信号の位相 φ は開始時 0。指令の速さ s = |v_xy| + 0.15|wz| が 0.05 を超えるときだけ進む（止まると止まる）。
   歩調は 0.1 m/s で 3 Hz、0.3〜0.4 m/s で 2 Hz、0.75 m/s で 3 Hz（式と値は MODEL.nrl.json、T14〜 は f_low 3.5）。
-- 指令の範囲は MODEL.nrl.json（T15〜 は vx ±0.75、vy ±0.3、wz ±1.0）でクランプ。`--vx-max` / `--wz-max` でさらに絞れる。
+- 指令の範囲は MODEL.nrl.json（T15〜 は vx ±0.75、vy ±0.3、wz ±1.0）でクランプ。`--vx-max` / `--vy-max` / `--wz-max` でさらに絞れる。
 - 状態表示に `ramp=(…) φ=…` が出る（ランプ後の指令と位相）。立ち止まると φ が止まる。
 - `cargo test nrl` が、namiashi_rl の MuJoCo sim2sim（Python）で回した T18 の 230 tick と同じ q_des を出すことを
   確かめる（`tests/fixtures/nrl/`、ずれ < 1e-4 rad）。
@@ -182,7 +182,7 @@ bluetoothctl                        # power on / agent on / default-agent / scan
 ```sh
 ./target/release/namiashi-run gamepad                              # 動かした軸・押したボタンの名前が出る
 ./target/release/namiashi-run gamepad --gamepad-map xbox           # 別の並びを試す
-./target/release/namiashi-run policy --contract nrl --model MODEL.onnx --gamepad --vx-max 0.15 --wz-max 0.3 --hold
+./target/release/namiashi-run policy --contract nrl --model MODEL.onnx --gamepad --vx-max 0.15 --vy-max 0 --wz-max 0.3 --hold
 ```
 
 | 操作 | 既定（`switch`、推定） | `xbox`（hid-nintendo） | `dualsense`（hid-generic） |
@@ -195,7 +195,7 @@ bluetoothctl                        # power on / agent on / default-agent / scan
 違っていれば `--gamepad-map vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,enable=BTN_TL,quit=BTN_START` のように書く
 （`-` は向きの反転、書かない項目は `switch` のまま）。`gamepad` の表示で、前・左・左旋回が + になるのが正しい向き。
 
-- スティックいっぱい = `--vx-max` / `--wz-max` / 学習範囲のうち狭い方。中央 12 % は不感帯。
+- スティックいっぱい = `--vx-max` / `--vy-max` / `--wz-max` / 学習範囲のうち狭い方。中央 12 % は不感帯。
 - 接続・再接続の直後は、許可ボタンを離してスティックを中央に戻した状態を一度見るまで動かない。切断が分かった時点で速度 0（歩容は続き、立ったまま）。
 - 圏外・電池切れ・電源断では、データが 300 ms 途絶えた時点で速度 0 にする。戻ったら許可ボタンを離すところからやり直し。
   床に下ろす前に、`gamepad` の表示中に許可ボタンとスティックを保ったままパッドの電源を切り、すぐ「切断」が出るのを確かめる。
@@ -204,8 +204,8 @@ bluetoothctl                        # power on / agent on / default-agent / scan
 ### S.BUS プロポで操縦する（`--sbus`、`--gamepad` と併用可）
 
 `src/operator.rs`。チャンネル・範囲・不感帯・反転はプロファイルの `[teleop.*]`、解釈は misa-runner の `SbusPilot`。
-スティックいっぱい = 方策の上限（学習範囲 ∩ `--vx-max` / `--wz-max`）。プロファイルの `[gait] max_*` は歩容の上限なので使わない
-（namiashi.toml の 0.15 m/s ではなく方策の上限まで出る。**初回は必ず `--vx-max` / `--wz-max` で絞る**）。
+スティックいっぱい = 方策の上限（学習範囲 ∩ `--vx-max` / `--vy-max` / `--wz-max`）。プロファイルの `[gait] max_*` は歩容の上限なので使わない
+（namiashi.toml の 0.15 m/s ではなく方策の上限まで出る。**初回は必ず `--vx-max` / `--vy-max` / `--wz-max` で絞る**）。
 
 ```sh
 ./target/release/namiashi-run policy --contract nrl --model MODEL.onnx --sbus --vx-max 0.15 --wz-max 0.3

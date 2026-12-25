@@ -72,6 +72,8 @@ pub(crate) struct Args {
     pub cmd0: [f64; 3],
     pub wz_max: f64,
     pub vx_max: Option<f64>,
+    /// 左右移動の上限 [m/s]（`--vy-max`）。省略時は学習範囲まで。
+    pub vy_max: Option<f64>,
     pub duration: Option<f64>,
     pub hold: bool,
     pub viz: bool,
@@ -123,7 +125,7 @@ impl Smoother {
 
 fn usage() -> String {
     "usage: namiashi-run policy --model policy.onnx [--robot robots/namiashi.toml] [--sim]\n\
-     \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--duration S] [--hold]\n\
+     \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--vy-max V] [--duration S] [--hold]\n\
      \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
      \x20  [--sbus] [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
      \x20  nrl の高さ指令つきだけ: [--height 0.245]\n\
@@ -146,6 +148,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         cmd0: [0.0; 3],
         wz_max: f64::NAN, // 契約確定後に埋める
         vx_max: None,
+        vy_max: None,
         duration: None,
         hold: false,
         viz: false,
@@ -194,6 +197,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                 }
             }
             "--vx-max" => out.vx_max = Some(num(&mut it, "--vx-max")?),
+            "--vy-max" => out.vy_max = Some(num(&mut it, "--vy-max")?),
             "--duration" => out.duration = Some(num(&mut it, "--duration")?),
             "--hold" => out.hold = true,
             "--viz" => out.viz = true,
@@ -346,7 +350,7 @@ pub(crate) type CmdClamp = Arc<dyn Fn([f64; 3]) -> [f64; 3] + Send + Sync>;
 
 pub(crate) fn cmd_clamp(a: &Args, ctl: &Controller) -> CmdClamp {
     let wz_max = a.wz_max.abs();
-    let vx_max = a.vx_max;
+    let (vx_max, vy_max) = (a.vx_max, a.vy_max);
     let nrl = match ctl {
         Controller::Nrl(n) => Some(n.c.clone()),
         Controller::Ref(_) => None,
@@ -358,6 +362,9 @@ pub(crate) fn cmd_clamp(a: &Args, ctl: &Controller) -> CmdClamp {
         };
         if let Some(m) = vx_max {
             c[0] = c[0].clamp(-m.abs(), m.abs());
+        }
+        if let Some(m) = vy_max {
+            c[1] = c[1].clamp(-m.abs(), m.abs());
         }
         c[2] = c[2].clamp(-wz_max, wz_max);
         c
