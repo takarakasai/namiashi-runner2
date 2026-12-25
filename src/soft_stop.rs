@@ -1,4 +1,6 @@
-//! 終わり方。いきなり脱力すると胴体がほぼ自由落下するので、その前に下ろす・沈める。
+//! 立ち上がりと終わり方。立ち上がりは股を寄せてから持ち上げる（[`stand_target`]）。
+//!
+//! 終わり方: いきなり脱力すると胴体がほぼ自由落下するので、その前に下ろす・沈める。
 //!
 //! - [`lower`]: 位置指令で伏せ姿勢までゆっくり下ろす（通常の終了）。
 //! - [`brake`]: 速度 0 を指令する。モータの速度ループが P だけなら、関節の速さに比例した
@@ -36,6 +38,38 @@ pub(crate) fn prone_pose(cfg: &AppConfig) -> Option<[f64; 12]> {
         q[leg * 3 + 2] += CALF_MARGIN_RAD;
     }
     Some(q)
+}
+
+/// 立ち上がりの前半: 股だけを寄せる時間。
+const TUCK_SECS: f64 = 1.0;
+/// 立ち上がりの後半: 腿と膝で持ち上げる時間。
+const LIFT_SECS: f64 = 2.0;
+pub(crate) const STAND_SECS: f64 = TUCK_SECS + LIFT_SECS;
+
+/// 立ち上がりの目標角（Isaac 型順、先頭 4 軸が股）。
+///
+/// 伏せは股が ±32° 開いている。全軸を同時に動かすと、足に体重が乗った後も股を寄せ続けるので、足が摩擦で
+/// 止まって股に 4〜7° の誤差が残り、立っている間ずっと電流が流れる（2026-12-25 の実機: 19 s で 37 → 62 ℃）。
+/// 体重が胴体に乗っているうちに股を寄せ切る。
+pub(crate) fn stand_target(from: &[f64; 12], to: &[f64; 12], t_s: f64) -> [f64; 12] {
+    let ease = |x: f64| {
+        let x = x.clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    };
+    let (hip, leg) = (ease(t_s / TUCK_SECS), ease((t_s - TUCK_SECS) / LIFT_SECS));
+    core::array::from_fn(|j| from[j] + if j < 4 { hip } else { leg } * (to[j] - from[j]))
+}
+
+/// どれかのモータがこの温度になったら、伏せまで下ろして終わる [℃]。
+pub(crate) const OVERTEMP_C: f64 = 70.0;
+
+/// [`OVERTEMP_C`] 以上の軸があれば、いちばん熱い軸の名前と温度。
+pub(crate) fn overheated(obs: &Observation) -> Option<(String, f64)> {
+    (0..12)
+        .filter_map(|i| Some((i, obs.get(AxisId::new(i as u16))?.health.temperature_c?)))
+        .filter(|(_, t)| *t >= OVERTEMP_C)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, t)| (format!("{} {}", ["FL", "FR", "RL", "RR"][i / 3], ["hip", "thigh", "calf"][i % 3]), t))
 }
 
 /// 今の姿勢から `prone` へ下ろす。`cancel` が真になるか、傾きが中断の角度を超えたら途中で `false` を返す。
@@ -199,6 +233,81 @@ mod tests {
             _ => assert!(lower(&mut p, &mut cmd, &mut obs, &PRONE, (31.0, 1.04, 0.0), &mut no, &mut nop).unwrap()),
         }
         (p.v, p.z)
+    }
+
+    /// 伏せから立たせて 2 s 待ち、股の誤差の最大 [rad]・最後の高さ [m]・途中の傾きの最大 [rad] を返す。
+    fn stand_from_prone(tuck: bool, mu: f64, imp: f64) -> (f64, f64, f64) {
+        let cfg = AppConfig::load("robots/namiashi.toml").unwrap();
+        let axes = misa_runner::snapshot::axis_layout(&cfg).unwrap().table;
+        let n = axes.len();
+        let home = axes
+            .axes()
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.name.clone(), if i < 12 { PRONE[i] } else { 0.0 }))
+            .collect();
+        let opts = SimOptions {
+            misa_path: "sim/tests/fixtures/namiashi/namiashi_meas.misa".into(),
+            control_period_s: CONTROL_DT,
+            timestep_s: Some(0.005),
+            actuator_kp: 31.0,
+            actuator_kv: 1.04,
+            velocity_kv: 1.04,
+            base_height_m: 0.08,
+            friction: Some([mu, 0.005, 0.0001]),
+            // 既定の接触は足がじわじわ滑り、実機のように踏ん張ったまま止まらない。
+            impratio: Some(imp),
+            cone: Some("elliptic".into()),
+            home,
+            root_link: "trunk".into(),
+            ..SimOptions::default()
+        };
+        let mut plant = MujocoPlant::new(axes, &opts).unwrap();
+        let (mut obs, mut cmd) = (Observation::empty(n, 4), Command::idle(n));
+        let mut from = [0.0; 12];
+        for (i, q) in PRONE.iter().enumerate() {
+            from[misa_to_isaac(i)] = *q;
+        }
+        let mut tilt = 0.0f64;
+        for k in 0..300 {
+            let t = (k as f64 - 50.0) * CONTROL_DT;
+            let q = if tuck {
+                stand_target(&from, &DEFAULT_ISAAC, t)
+            } else {
+                let p = (t / 2.0).clamp(0.0, 1.0);
+                core::array::from_fn(|j| from[j] + p * (DEFAULT_ISAAC[j] - from[j]))
+            };
+            crate::policy::write_leg_targets(&mut cmd, &q, 31.0, 1.04, 0.0);
+            plant.exchange(&cmd, &mut obs).unwrap();
+            tilt = tilt.max(obs_input(&obs).unwrap().1);
+        }
+        let q = obs_input(&obs).unwrap().0.joint_q_isaac;
+        eprintln!("  寄せ {tuck} μ {mu} 股 {:.1?}°", [0, 1, 2, 3].map(|j| q[j].to_degrees()));
+        let err = (0..4).map(|j| (q[j] - DEFAULT_ISAAC[j]).abs()).fold(0.0, f64::max);
+        (err, plant.base_position().unwrap()[2], tilt)
+    }
+
+    #[test]
+    fn overheated_names_the_hottest_axis() {
+        let mut obs = Observation::empty(16, 4);
+        assert_eq!(overheated(&obs), None, "温度が読めていないとき");
+        for (i, t) in [(2, 69.9), (6, 71.0), (9, 70.0), (13, 99.0)] {
+            obs.get_mut(AxisId::new(i)).unwrap().health.temperature_c = Some(t);
+        }
+        assert_eq!(overheated(&obs), Some(("RL hip".into(), 71.0)));
+        obs.get_mut(AxisId::new(6)).unwrap().health.temperature_c = Some(50.0);
+        obs.get_mut(AxisId::new(9)).unwrap().health.temperature_c = Some(50.0);
+        assert_eq!(overheated(&obs), None, "脚 12 軸だけを見る");
+    }
+
+    #[test]
+    fn tucking_first_stands_with_less_hip_error() {
+        for (mu, imp) in [(0.6, 100.0), (1.0, 10.0), (1.0, 100.0), (1.5, 100.0), (2.0, 100.0)] {
+            let (old, new) = (stand_from_prone(false, mu, imp), stand_from_prone(true, mu, imp));
+            assert!(new.0 < 0.035, "股が開いたまま μ={mu} {new:?}");
+            assert!(new.0 < old.0 && new.1 > 0.24 && new.2 < 0.2, "μ={mu} {new:?} {old:?}");
+            eprintln!("股の誤差[rad]/高さ[m]/傾き[rad] μ={mu} imp={imp}: 同時 {old:.3?} 股が先 {new:.3?}");
+        }
     }
 
     #[test]

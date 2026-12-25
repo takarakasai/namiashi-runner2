@@ -14,10 +14,10 @@
 //!
 //! 立ち上げは misa-runner の `run` と同じ手順（`runner::start_serial`:
 //! IMU・マルチターン原点・12 軸の初回読み出し・電源投入後 1 回の原点張り直し）
-//! を通してから、実測姿勢 → 立位へ 2 s でランプし、方策に渡す。
+//! を通してから、股を寄せて（1 s）立ち（2 s）、方策に渡す。
 //!
 //! 安全: 傾き 45°・観測の欠損や推論失敗の連続・CH5 の脱力では、ブレーキで沈めてから脱力。
-//! 通常の終了は立位 → 伏せと下ろしてから脱力（`soft_stop`）。**初回はベンチで脚を浮かせて**、
+//! モータが 70 ℃ になったら通常の終了に入る。通常の終了は立位 → 伏せと下ろしてから脱力（`soft_stop`）。**初回はベンチで脚を浮かせて**、
 //! 内蔵ループの応答を確認してから床に下ろす（doc/ の立ち上げ手順）。
 
 use std::io::Write as _;
@@ -39,8 +39,6 @@ use crate::operator::{Action, Operator};
 
 /// 推論と指令の周期（学習時の decimation 4 × 5 ms）。
 pub(crate) const CONTROL_DT: f64 = 0.02;
-/// 実測姿勢 → 立位のランプ [s]。
-const RAMP_SECS: f64 = 2.0;
 /// 傾きの中断 [rad]。速度 0 のブレーキで沈めてから脱力する。
 pub(crate) const TILT_ABORT_RAD: f64 = 45.0_f64.to_radians();
 /// 観測欠損・推論失敗がこれだけ連続したら中断。
@@ -761,8 +759,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     };
 
     // ── A: 実測姿勢 → 立位へランプ ──
-    eprintln!("policy: 立位へ {RAMP_SECS} s でランプします（q / Ctrl-C でその場から沈めて脱力）\r");
-    let ramp_n = (RAMP_SECS / CONTROL_DT) as u64;
+    eprintln!("policy: 股を寄せてから立ちます（{} s、q / Ctrl-C でその場から沈めて脱力）\r", crate::soft_stop::STAND_SECS);
+    let ramp_n = (crate::soft_stop::STAND_SECS / CONTROL_DT) as u64;
     // ランプ中も CH5 の脱力と終了操作を見る。
     let mut relax = false;
     let stop = |op: &mut Option<Operator>, relax: &mut bool| {
@@ -773,8 +771,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         if stop(&mut op, &mut relax) {
             break;
         }
-        let p = i as f64 / ramp_n as f64;
-        let q: [f64; 12] = core::array::from_fn(|j| (1.0 - p) * start_isaac[j] + p * default_isaac[j]);
+        let q = crate::soft_stop::stand_target(&start_isaac, &default_isaac, i as f64 * CONTROL_DT);
         write_leg_targets(&mut cmd, &q, 0.0, 0.0, max_speed);
         plant.exchange(&cmd, &mut obs)?;
         sleep_until_next(&mut tick);
@@ -839,6 +836,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             }
         }
         plant.exchange(&cmd, &mut obs)?;
+        if let Some((name, t)) = crate::soft_stop::overheated(&obs) {
+            eprintln!("\r\npolicy: {name} が {t:.0} ℃ です。伏せまで下ろして終了します（冷めるまで待ってください）\r");
+            break;
+        }
         let cmd_user = match op.as_mut().map(Operator::poll) {
             Some(Action::Relax) => {
                 relax = true;
