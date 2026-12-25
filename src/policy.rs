@@ -41,6 +41,8 @@ use crate::operator::{Action, Operator};
 pub(crate) const CONTROL_DT: f64 = 0.02;
 /// 傾きの中断 [rad]。速度 0 のブレーキで沈めてから脱力する。
 pub(crate) const TILT_ABORT_RAD: f64 = 45.0_f64.to_radians();
+/// 終了の前に、速度 0 の方策で足踏みを止めて揺れを収める周期数（1.5 s）。
+const SETTLE_TICKS: u32 = 75;
 /// 観測欠損・推論失敗がこれだけ連続したら中断。
 const MAX_CONSECUTIVE_FAULTS: u32 = 10;
 /// 運用の既定 |wz| 上限（契約世代ごと）。
@@ -829,16 +831,22 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         if a.hold { "--hold — 方策は走らせず立位を保持して観測だけ表示します" } else { "RUNNING" }
     );
 
-    while !relax && !quit.load(Ordering::Relaxed) {
-        if let Some(d) = a.duration {
-            if run_start.elapsed().as_secs_f64() >= d {
-                break;
-            }
+    // 終了操作・時間切れ・過熱では、踏み替えの途中から下ろすとふらつく。速度 0 が SETTLE_TICKS 続いてから抜ける。
+    let mut ending = false;
+    let mut still: u32 = 0;
+    while !relax {
+        let timeout = a.duration.is_some_and(|d| run_start.elapsed().as_secs_f64() >= d);
+        if !ending && (timeout || quit.load(Ordering::Relaxed)) {
+            ending = true;
+            eprintln!("\r\npolicy: 終了します。足踏みを止めてから下ろします\r");
+        }
+        if ending && (a.hold || still >= SETTLE_TICKS) {
+            break;
         }
         plant.exchange(&cmd, &mut obs)?;
-        if let Some((name, t)) = crate::soft_stop::overheated(&obs) {
+        if let Some((name, t)) = crate::soft_stop::overheated(&obs).filter(|_| !ending) {
             eprintln!("\r\npolicy: {name} が {t:.0} ℃ です。伏せまで下ろして終了します（冷めるまで待ってください）\r");
-            break;
+            ending = true;
         }
         let cmd_user = match op.as_mut().map(Operator::poll) {
             Some(Action::Relax) => {
@@ -848,6 +856,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             Some(Action::Drive(c)) => c,
             None => *cmd_shared.lock().unwrap(),
         };
+        let cmd_user = if ending { [0.0; 3] } else { cmd_user };
+        still = if cmd_user == [0.0; 3] { still.saturating_add(1) } else { 0 };
         let cmd_now = match servo.as_mut() {
             Some(sv) => sv.apply(obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0), cmd_user, CONTROL_DT),
             None => cmd_user,
