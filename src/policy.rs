@@ -79,6 +79,8 @@ pub(crate) struct Args {
     pub vx_back_max: Option<f64>,
     /// 左右移動の上限 [m/s]（`--vy-max`）。省略時は学習範囲まで。
     pub vy_max: Option<f64>,
+    /// 左右の指令が変わる速さの上限 [m/s²]（`--vy-rate`）。急な停止・切り返しで横に揺れるのを抑える。省略時はなし。
+    pub vy_rate: Option<f64>,
     pub duration: Option<f64>,
     pub hold: bool,
     pub viz: bool,
@@ -136,7 +138,7 @@ impl Smoother {
 
 fn usage() -> String {
     "usage: namiashi-run policy --model policy.onnx [--robot robots/namiashi.toml] [--sim]\n\
-     \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--vx-back-max V] [--low-voltage V] [--vy-max V] [--duration S] [--hold]\n\
+     \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--vx-back-max V] [--low-voltage V] [--vy-max V] [--vy-rate A] [--duration S] [--hold]\n\
      \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
      \x20  [--sbus] [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
      \x20  nrl の高さ指令つきだけ: [--height 0.245] [--height-min 0.16]（プロポの CH3・パッドの h 軸を下げるとここまで低くなる）\n\
@@ -161,6 +163,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         vx_max: None,
         vx_back_max: None,
         vy_max: None,
+        vy_rate: None,
         duration: None,
         hold: false,
         viz: false,
@@ -215,6 +218,13 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
             "--low-voltage" => out.low_voltage = Some(num(&mut it, "--low-voltage")?),
             "--vx-back-max" => out.vx_back_max = Some(num(&mut it, "--vx-back-max")?),
             "--vy-max" => out.vy_max = Some(num(&mut it, "--vy-max")?),
+            "--vy-rate" => {
+                let r = num(&mut it, "--vy-rate")?;
+                if !(r.is_finite() && r > 0.0) {
+                    return Err(format!("--vy-rate は正の値（{r}）"));
+                }
+                out.vy_rate = Some(r);
+            }
             "--duration" => out.duration = Some(num(&mut it, "--duration")?),
             "--hold" => out.hold = true,
             "--viz" => out.viz = true,
@@ -616,6 +626,11 @@ impl HeightStick {
     }
 }
 
+/// `now` を `goal` へ、1 tick に `rate·dt` まで近づける。
+pub(crate) fn slew(now: f64, goal: f64, rate: f64, dt: f64) -> f64 {
+    now + (goal - now).clamp(-rate * dt, rate * dt)
+}
+
 impl Contract {
     fn label(self) -> &'static str {
         match self {
@@ -936,6 +951,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     };
     let mut low_v = a.low_voltage.map(crate::soft_stop::LowVoltage::new);
     let mut still: u32 = 0;
+    let mut vy_now = 0.0;
     // 端末でなければ（サービスのログ）10 秒に 1 行にする。
     let (status_every, status_end) = if std::io::stderr().is_terminal() { (0.5, "   ") } else { (10.0, "\n") };
     while !relax {
@@ -970,7 +986,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         if let (Some(hs), Some(x), Controller::Nrl(c)) = (height.as_mut(), stick, &mut ctl) {
             c.set_height_target(hs.step(x, CONTROL_DT))?;
         }
-        let cmd_user = if ending { [0.0; 3] } else { cmd_user };
+        let mut cmd_user = if ending { [0.0; 3] } else { cmd_user };
+        if let Some(rate) = a.vy_rate {
+            vy_now = slew(vy_now, cmd_user[1], rate, CONTROL_DT);
+            cmd_user[1] = vy_now;
+        }
         still = if cmd_user == [0.0; 3] { still.saturating_add(1) } else { 0 };
         let cmd_now = match servo.as_mut() {
             Some(sv) => sv.apply(obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0), cmd_user, CONTROL_DT),
@@ -1216,6 +1236,23 @@ mod relax_tests {
 
 #[cfg(test)]
 mod smooth_tests {
+    #[test]
+    fn sideways_command_ramps_to_exact_zero_and_through_a_reversal() {
+        let (mut v, mut n) = (0.15, 0);
+        while v != 0.0 {
+            let next = super::slew(v, 0.0, 0.3, 0.02);
+            assert!((next - v).abs() <= 0.006 + 1e-12);
+            v = next;
+            n += 1;
+            assert!(n <= 26, "0.15 m/s から約 0.5 s で止まる");
+        }
+        assert!(n >= 25);
+        for _ in 0..51 {
+            v = super::slew(v, -0.15, 0.3, 0.02);
+        }
+        assert_eq!(v, -0.15);
+    }
+
     use super::Smoother;
 
     #[test]

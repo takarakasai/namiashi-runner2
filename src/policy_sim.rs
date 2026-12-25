@@ -209,6 +209,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         }
         sv
     });
+    let mut vy_now = 0.0;
     eprintln!("policy-sim: RUNNING\r");
     while !quit.load(Ordering::Relaxed) {
         let t = k as f64 * CONTROL_DT;
@@ -217,11 +218,15 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
                 break;
             }
         }
-        let cmd_user = match op.as_mut().map(|o| o.poll()) {
+        let mut cmd_user = match op.as_mut().map(|o| o.poll()) {
             Some(crate::operator::Action::Drive(c)) => c,
             Some(crate::operator::Action::Relax) => break, // --sbus は --sim で弾くので来ない
             None => *cmd_shared.lock().unwrap(),
         };
+        if let Some(rate) = a.vy_rate {
+            vy_now = crate::policy::slew(vy_now, cmd_user[1], rate, CONTROL_DT);
+            cmd_user[1] = vy_now;
+        }
         let cmd_now = match servo.as_mut() {
             Some(sv) => sv.apply(obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0), cmd_user, CONTROL_DT),
             None => cmd_user,
