@@ -8,13 +8,16 @@
 //!    ゲームパッドは、切れた後に許可ボタンが離れているのを見るまで受け付けない。
 //! 5. `--sbus` が無ければゲームパッドだけで決まる。
 //!
-//! 始め方（[`StartGate`]）: リンクが生きた状態で CH5 が脱力 → 初期姿勢と動くのを見るまで励磁しない。
+//! 始め方: リンクが生きた状態で CH5 が脱力 → 初期姿勢と動くか（[`StartGate`]）、プロポのリンクが無いときに
+//! ゲームパッドの許可ボタン + stand が [`PAD_STAND_POLLS`] 続くまで励磁しない。
+//! パッドで始めたら、プロポがつながるまでは 5. と同じ。**つながったら 1. に戻る（CH5 が脱力ならその場で沈む）。**
+//! パッドの relax は、どちらで操縦していても CH5 の脱力と同じに効く。
 //!
 //! スティックの解釈（チャンネル・範囲・不感帯・反転・CH8 で横移動と旋回を止めること）は misa-runner の
 //! `SbusPilot` とプロファイルの `[teleop.*]` のもの。`[gait] max_*` は**歩容の上限**で方策の上限ではないので、
 //! いったん割って −1..1 に戻し、方策の指令範囲（学習範囲 ∩ --vx-max / --wz-max）へ掛け直す。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -24,7 +27,7 @@ use misa_runner::misa_hal::ch348::PortMap;
 use misa_runner::pilot::SbusPilot;
 use misa_runner::AppConfig;
 
-use crate::gamepad::{Pad, PadOut};
+use crate::gamepad::{PadOut, PadStart};
 use crate::policy::CmdClamp;
 
 /// −1..1 の操作量 → 速度指令。いっぱい = その向きの上限（クランプが決める）。
@@ -75,16 +78,23 @@ struct Arbiter {
     link: bool,
     /// S.BUS が切れた後、許可ボタンが離れるのを待っている。
     pad_locked: bool,
+    /// プロポを見るか。パッドで始めたときは、リンクが来るまで false。
+    engaged: bool,
+    /// いまパッドの入力で動かしている。
+    pad_drives: bool,
 }
 
 impl Default for Arbiter {
     fn default() -> Self {
-        Self { link: true, pad_locked: false }
+        Self { link: true, pad_locked: false, engaged: true, pad_drives: false }
     }
 }
 
 impl Arbiter {
     fn decide(&mut self, sbus: Option<&SbusIn>, pad: &PadOut, clamp: &CmdClamp) -> Action {
+        self.pad_drives = false;
+        self.engaged |= sbus.is_some_and(|s| s.link);
+        let sbus = sbus.filter(|_| self.engaged);
         if let Some(s) = sbus {
             if self.link && !s.link {
                 self.pad_locked = true;
@@ -106,6 +116,7 @@ impl Arbiter {
             }
         }
         if pad.enable && !self.pad_locked {
+            self.pad_drives = true;
             Action::Drive(clamp(pad.cmd))
         } else {
             Action::Drive([0.0; 3])
@@ -169,12 +180,20 @@ impl Sbus {
 }
 
 const POLL: Duration = Duration::from_millis(20);
+/// パッドで立つには、許可ボタン + stand をこの回数（0.5 s）押し続ける。
+const PAD_STAND_POLLS: u32 = 25;
 
 /// 操縦入力の束。落とすと入力スレッドを止め、端末を元に戻す。
 pub(crate) struct Operator {
     arb: Arbiter,
     sbus: Option<Sbus>,
     pad: Arc<Mutex<PadOut>>,
+    has_pad: bool,
+    /// パッドの relax が押された回数と、そのうち処理済みの数。
+    pad_relax: Arc<AtomicU32>,
+    relax_done: u32,
+    /// いまの高さのスティック（−1..1）。
+    height: Option<f64>,
     clamp: CmdClamp,
     quit: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -182,25 +201,37 @@ pub(crate) struct Operator {
 }
 
 impl Operator {
-    pub(crate) fn start(pad: Option<Pad>, sbus: Option<Sbus>, quit: Arc<AtomicBool>, clamp: CmdClamp) -> Self {
+    pub(crate) fn start(pad: Option<PadStart>, sbus: Option<Sbus>, quit: Arc<AtomicBool>, clamp: CmdClamp) -> Self {
         let out = Arc::new(Mutex::new(PadOut::default()));
+        let (has_pad, pad_relax) = (pad.is_some(), Arc::new(AtomicU32::new(0)));
         let mut threads: Vec<_> = spawn_quit_keys(quit.clone()).into_iter().collect();
         if let Some(p) = pad {
-            threads.push(crate::gamepad::spawn(p, out.clone(), quit.clone(), clamp.clone()));
+            threads.push(crate::gamepad::spawn(p, out.clone(), pad_relax.clone(), quit.clone(), clamp.clone()));
         }
         if sbus.is_some() {
             eprintln!("policy: S.BUS — CH5 脱力 = ブレーキで沈めて脱力・終了 / 初期姿勢 = 速度 0 / 歩行 = スティックで操縦\r");
         }
-        Self { arb: Arbiter::default(), sbus, pad: out, clamp, quit, threads, last: None }
+        Self { arb: Arbiter::default(), sbus, pad: out, has_pad, pad_relax, relax_done: 0, height: None, clamp, quit, threads, last: None }
     }
 
-    /// CH5 が 脱力 → 初期姿勢 と動くまで待つ。終了操作なら false。`--sbus` が無ければすぐ true。
+    /// 立つ操作（CH5 の 脱力 → 初期姿勢、またはパッドの許可ボタン + stand）を待つ。終了操作なら false。
     pub(crate) fn wait_stand(&mut self) -> bool {
-        let Some(s) = self.sbus.as_mut() else { return true };
-        eprintln!("policy: CH5 を脱力から初期姿勢（中段）へ動かすと励磁して立ちます\r");
-        let mut gate = StartGate::default();
+        if self.sbus.is_some() {
+            eprintln!("policy: CH5 を脱力から初期姿勢（中段）へ動かすと励磁して立ちます\r");
+        }
+        if self.has_pad {
+            eprintln!("policy: プロポがつながっていなければ、パッドの許可ボタン + stand（DualSense は L1 + △）を 0.5 s 押すと励磁して立ちます\r");
+        }
+        let (mut gate, mut held) = (StartGate::default(), 0);
         while !self.quit.load(Ordering::Relaxed) {
-            if gate.update(&s.read()) {
+            let s = self.sbus.as_mut().map(Sbus::read);
+            let by_radio = s.is_some_and(|s| gate.update(&s));
+            let pad = *self.pad.lock().unwrap_or_else(|e| e.into_inner());
+            held = if pad.stand && !s.is_some_and(|s| s.link) { held + 1 } else { 0 };
+            if by_radio || held >= PAD_STAND_POLLS {
+                self.arb.engaged = by_radio;
+                // 待っている間に押された relax は数えない。
+                self.relax_done = self.pad_relax.load(Ordering::Relaxed);
                 return true;
             }
             std::thread::sleep(POLL);
@@ -219,12 +250,18 @@ impl Operator {
         }
         self.last = s;
         let pad = *self.pad.lock().unwrap_or_else(|e| e.into_inner());
-        self.arb.decide(s.as_ref(), &pad, &self.clamp)
+        let n = self.pad_relax.load(Ordering::Relaxed);
+        if std::mem::replace(&mut self.relax_done, n) != n {
+            return Action::Relax;
+        }
+        let action = self.arb.decide(s.as_ref(), &pad, &self.clamp);
+        self.height = if self.arb.pad_drives { pad.height } else { s.filter(|s| s.link).map(|s| s.height) };
+        action
     }
 
-    /// 高さのスティック（−1..1）。プロポが無いか、リンクが切れていれば `None`（= 今の高さのまま）。
+    /// 動かしている側の高さのスティック（−1..1）。どちらも効いていなければ `None`（= 今の高さのまま）。
     pub(crate) fn height(&self) -> Option<f64> {
-        self.last.filter(|s| s.link).map(|s| s.height)
+        self.height
     }
 
     /// 状態表示の断片。
@@ -287,7 +324,7 @@ mod tests {
         SbusIn { link, mode, axes, height: 0.0 }
     }
     fn held() -> PadOut {
-        PadOut { cmd: PAD, enable: true }
+        PadOut { cmd: PAD, enable: true, ..Default::default() }
     }
     fn released() -> PadOut {
         PadOut::default()
@@ -344,6 +381,19 @@ mod tests {
     }
 
     #[test]
+    fn pad_start_ignores_the_radio_until_it_connects() {
+        let mut a = Arbiter { engaged: false, ..Default::default() };
+        // 送信機が切れている間の CH5 は脱力の保持値。パッドを止めない
+        assert_eq!(a.decide(Some(&sb(false, Relax, [0.0; 3])), &held(), &clamp()), Action::Drive(PAD));
+        assert!(a.pad_drives);
+        assert_eq!(a.decide(Some(&sb(true, Stand, [0.0; 3])), &held(), &clamp()), Z);
+        assert!(!a.pad_drives);
+        assert_eq!(a.decide(Some(&sb(true, Relax, [0.0; 3])), &held(), &clamp()), Action::Relax);
+        // 一度つながった後は、切れても元の規則（プロポで始めたとき）に戻る
+        assert_eq!(a.decide(Some(&sb(false, Walk, [0.0; 3])), &held(), &clamp()), Z);
+    }
+
+    #[test]
     fn gamepad_alone() {
         let mut a = Arbiter::default();
         assert_eq!(a.decide(None, &held(), &clamp()), Action::Drive(PAD));
@@ -356,7 +406,7 @@ mod tests {
         let full = |x: f64| sb(true, Walk, [x; 3]);
         assert_eq!(a.decide(Some(&full(1.0)), &released(), &clamp()), Action::Drive([0.6, 0.3, 1.0]));
         assert_eq!(a.decide(Some(&full(-1.0)), &released(), &clamp()), Action::Drive([-0.4, -0.3, -1.0]));
-        let wild = PadOut { cmd: [9.0, -9.0, 9.0], enable: true };
+        let wild = PadOut { cmd: [9.0, -9.0, 9.0], enable: true, ..Default::default() };
         assert_eq!(a.decide(None, &wild, &clamp()), Action::Drive([0.6, -0.3, 1.0]));
     }
 

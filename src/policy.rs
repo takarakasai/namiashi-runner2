@@ -139,7 +139,7 @@ fn usage() -> String {
      \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--vx-back-max V] [--low-voltage V] [--vy-max V] [--duration S] [--hold]\n\
      \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
      \x20  [--sbus] [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
-     \x20  nrl の高さ指令つきだけ: [--height 0.245] [--height-min 0.16]（プロポの CH3 を下げるとここまで低くなる）\n\
+     \x20  nrl の高さ指令つきだけ: [--height 0.245] [--height-min 0.16]（プロポの CH3・パッドの h 軸を下げるとここまで低くなる）\n\
      \x20  目標角を均す: [--smooth 0.2..1]（1 = なし）\n\
      \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4]"
         .into()
@@ -260,8 +260,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
     if !out.gamepad && out.gamepad_device.is_some() {
         return Err("--gamepad-device には --gamepad も要ります".into());
     }
-    if out.height_min.is_some() && !out.sbus {
-        return Err("--height-min はプロポ（--sbus）の CH3 で使います".into());
+    if out.height_min.is_some() && (out.sim || !(out.sbus || out.gamepad)) {
+        return Err("--height-min は実機の --sbus（CH3）か --gamepad（h 軸）で使います".into());
     }
     if (out.height.is_some() || out.height_min.is_some()) && out.contract != Contract::Nrl {
         return Err("--height は --contract nrl（高さ指令つきの方策）だけです".into());
@@ -403,10 +403,17 @@ pub(crate) fn cmd_clamp(a: &Args, ctl: &Controller) -> CmdClamp {
 const STEP_V: f64 = 0.05;
 const STEP_WZ: f64 = 0.05;
 
-pub(crate) fn open_gamepad(a: &Args) -> Result<Option<crate::gamepad::Pad>, String> {
-    a.gamepad
-        .then(|| crate::gamepad::Pad::open(a.gamepad_device.as_deref(), a.gamepad_map.clone()))
-        .transpose()
+/// `--sbus` と一緒なら、パッドは後からつながってもよい。パッドだけなら無ければ Err。
+pub(crate) fn open_gamepad(a: &Args) -> Result<Option<crate::gamepad::PadStart>, String> {
+    if !a.gamepad {
+        return Ok(None);
+    }
+    let (want, map) = (a.gamepad_device.clone(), a.gamepad_map.clone());
+    let pad = match crate::gamepad::Pad::open(want.as_deref(), map.clone()) {
+        Err(e) if !a.sbus => return Err(e),
+        r => r.ok(),
+    };
+    Ok(Some(crate::gamepad::PadStart { pad, want, map }))
 }
 
 /// WASD テレオペ（別スレッド、crossterm の raw モード）。
@@ -742,14 +749,17 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let map = PortMap::discover().map_err(|e| e.to_string())?;
     let plant = misa_runner::plant::SerialPlant::connect_with(&cfg, &map)?;
     let opts = RunOptions {
-        allow_no_sbus: !a.sbus,
+        // パッドでも始められるなら、送信機が無くても待ち受けに入る（立つ操作は wait_stand が見る）。
+        allow_no_sbus: !a.sbus || a.gamepad,
         ..RunOptions::default()
     };
     let (plant, sbus, _pilot) = if a.sbus {
         let mut s = crate::operator::Sbus::connect(&cfg, &map)?;
         // start_serial も CH5 を見るが、フェイルセーフ中の保持値でも通るので先にリンクごと確かめる
         // （この後で原点の張り直しが走り得る）。
-        s.wait_relax();
+        if !a.gamepad || cfg.control.zero_multiturn_on_boot {
+            s.wait_relax();
+        }
         (start_serial(&cfg, &opts, plant, &s.pilot)?, Some(s), None)
     } else {
         let pilot = misa_runner::pilot::SbusPilot::connect_with(&cfg, &map, true)?;
@@ -919,7 +929,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let mut height = match (a.height_min, &mut ctl) {
         (Some(min), Controller::Nrl(c)) => {
             let (min, top) = (c.set_height_target(min)?, c.set_height_target(a.height.unwrap_or(f64::MAX))?);
-            eprintln!("policy: 高さ — CH3 中立以上 = {top:.3} m、いっぱい下 = {min:.3} m\r");
+            eprintln!("policy: 高さ — スティック中立以上 = {top:.3} m、いっぱい下 = {min:.3} m\r");
             Some(HeightStick { top, min: min.min(top), now: top })
         }
         _ => None,
@@ -1040,7 +1050,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let mut wait = || sleep_until_next(&mut tick);
     if abort.is_some() || relax {
         if relax {
-            eprintln!("\r\npolicy: CH5 が脱力です。ブレーキで沈めてから脱力します\r");
+            eprintln!("\r\npolicy: 脱力の操作（CH5 かパッド）です。ブレーキで沈めてから脱力します\r");
         }
         crate::soft_stop::brake(&mut plant.plant, &mut cmd, &mut obs, crate::soft_stop::BRAKE_SECS, &mut wait);
         plant.disarm()?;

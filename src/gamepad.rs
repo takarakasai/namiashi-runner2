@@ -6,6 +6,7 @@
 //! - **許可ボタンを押している間だけ**速度を出す。離す・スティックを戻すと 0。
 //! - つないだ直後と再接続の直後は、許可ボタンが**離れていて、スティックが中央にある**のを一度見るまで
 //!   速度を出さない。
+//! - 立つのは許可ボタン + stand を押し続けたとき、relax はいつでも（許可ボタンなしで）効く。
 //! - 読み取り失敗（切断）で 0 にして、同じパッドが戻るのを待つ。
 //! - スレッドがどう終わっても 0 に戻す（[`ZeroOnDrop`]）。
 //! - evdev は無操作だとイベントが来ないので、本体の「来ない」は切断と見なせない。一方 Bluetooth の電源断・
@@ -15,7 +16,7 @@
 //!   増え続けることを見る（[`hci`]）。どちらも使えない Bluetooth パッドは操縦に使わせない。
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,20 +32,23 @@ const REOPEN: Duration = Duration::from_millis(500);
 const HEARTBEAT: Duration = Duration::from_millis(300);
 
 /// Switch モードを標準 HID として見たときの並び（B A Y X L R ZL ZR − ＋ …）からの**推定**。実物で未確認。
-const MAP_SWITCH: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,enable=BTN_TL,quit=BTN_TR2";
+const MAP_SWITCH: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,h=-ABS_RY,enable=BTN_TL,quit=BTN_TR2,stand=BTN_NORTH,relax=BTN_EAST";
 /// Xbox 系の並び（xpad ドライバ・hid-nintendo など）。enable = L1、quit = START / ＋。
-const MAP_XBOX: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,enable=BTN_TL,quit=BTN_START";
+const MAP_XBOX: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,h=-ABS_RY,enable=BTN_TL,quit=BTN_START,stand=BTN_NORTH,relax=BTN_EAST";
 
-/// DualSense を hid-generic で見たときの並び（hid-playstation 無し）。enable = L1、quit = OPTIONS。
-const MAP_DUALSENSE: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_Z,enable=BTN_WEST,quit=BTN_TR2";
+/// DualSense を hid-generic で見たときの並び（hid-playstation 無し）。enable = L1、quit = OPTIONS、
+/// stand = △、relax = ○（ボタンは □ × ○ △ L1 R1 L2 R2 … の順に BTN_SOUTH から並ぶ）。
+const MAP_DUALSENSE: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_Z,h=-ABS_RZ,enable=BTN_WEST,quit=BTN_TR2,stand=BTN_NORTH,relax=BTN_C";
 
 /// 軸とボタンの割り当て。軸は (コード, 向き)。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Map {
-    /// vx, vy, wz
-    axes: [(AbsoluteAxisCode, f64); 3],
+    /// vx, vy, wz, 高さ
+    axes: [(AbsoluteAxisCode, f64); 4],
     enable: KeyCode,
     quit: KeyCode,
+    stand: KeyCode,
+    relax: KeyCode,
 }
 
 impl Map {
@@ -61,9 +65,12 @@ impl Map {
                 (AbsoluteAxisCode::ABS_Y, -1.0),
                 (AbsoluteAxisCode::ABS_X, -1.0),
                 (AbsoluteAxisCode::ABS_RX, -1.0),
+                (AbsoluteAxisCode::ABS_RY, -1.0),
             ],
             enable: KeyCode::BTN_TL,
             quit: KeyCode::BTN_TR2,
+            stand: KeyCode::BTN_NORTH,
+            relax: KeyCode::BTN_EAST,
         };
         for item in spec.split(',') {
             let (k, v) = item
@@ -74,6 +81,7 @@ impl Map {
                 "vx" => 0,
                 "vy" => 1,
                 "wz" => 2,
+                "h" => 3,
                 "enable" => {
                     m.enable = key(v.trim())?;
                     continue;
@@ -82,17 +90,30 @@ impl Map {
                     m.quit = key(v.trim())?;
                     continue;
                 }
-                other => return Err(format!("--gamepad-map: 知らない項目 {other:?}（vx vy wz enable quit）")),
+                "stand" => {
+                    m.stand = key(v.trim())?;
+                    continue;
+                }
+                "relax" => {
+                    m.relax = key(v.trim())?;
+                    continue;
+                }
+                other => return Err(format!("--gamepad-map: 知らない項目 {other:?}（vx vy wz h enable quit stand relax）")),
             };
             let v = v.trim();
             let (sign, name) = v.strip_prefix('-').map_or((1.0, v), |n| (-1.0, n));
             let code = name.parse().map_err(|_| format!("--gamepad-map: 知らない軸 {name:?}"))?;
             m.axes[i] = (code, sign);
         }
-        if m.enable == m.quit {
-            return Err("--gamepad-map: enable と quit が同じボタンです".into());
+        let keys = m.keys();
+        if (1..keys.len()).any(|i| keys[..i].contains(&keys[i])) {
+            return Err("--gamepad-map: enable / quit / stand / relax に同じボタンがあります".into());
         }
         Ok(m)
+    }
+
+    fn keys(&self) -> [KeyCode; 4] {
+        [self.enable, self.quit, self.stand, self.relax]
     }
 
     /// デバイスに無いコードの名前。
@@ -103,7 +124,7 @@ impl Map {
                 out.push(format!("{c:?}"));
             }
         }
-        for k in [self.enable, self.quit] {
+        for k in self.keys() {
             if !d.supported_keys().is_some_and(|s| s.contains(k)) {
                 out.push(format!("{k:?}"));
             }
@@ -126,12 +147,15 @@ fn normalize(value: i32, min: i32, max: i32) -> f64 {
     }
 }
 
-/// ある時点の入力。`axes` は割り当てと向きを当てた vx, vy, wz（−1..1）。
+/// ある時点の入力。`axes` は割り当てと向きを当てた vx, vy, wz, 高さ（−1..1）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Frame {
-    axes: [f64; 3],
+    axes: [f64; 4],
     enable: bool,
     quit: bool,
+    stand: bool,
+    /// relax が新しく押された。
+    relax: bool,
 }
 
 /// 制御ループへ渡す値。`cmd` は許可ボタンとクランプを通した後の速度。
@@ -140,6 +164,10 @@ pub(crate) struct PadOut {
     pub cmd: [f64; 3],
     /// 許可ボタンが押されている（切断中は false）。
     pub enable: bool,
+    /// 許可ボタンと stand が一緒に押されている。
+    pub stand: bool,
+    /// 高さのスティック（−1..1）。許可ボタンを離している間は `None`（= 今の高さのまま）。
+    pub height: Option<f64>,
 }
 
 /// 許可ボタンの状態機械。
@@ -154,13 +182,20 @@ impl Gate {
         if !f.enable {
             // 最初の入力が届くまでカーネルの軸の値は 0。範囲が 0..65535 のパッドでは「端まで倒した」に
             // 見えるので、全軸が中央にあるのも見てから有効にする。
-            self.armed |= f.axes == [0.0; 3];
+            self.armed |= f.axes == [0.0; 4];
             return [0.0; 3];
         }
         if !self.armed {
             return [0.0; 3];
         }
-        crate::operator::scale(f.axes, clamp)
+        let [x, y, w, _] = f.axes;
+        crate::operator::scale([x, y, w], clamp)
+    }
+
+    fn output(&mut self, f: &Frame, clamp: &CmdClamp) -> PadOut {
+        let cmd = self.command(f, clamp);
+        let on = f.enable && self.armed;
+        PadOut { cmd, enable: f.enable, stand: on && f.stand, height: on.then_some(f.axes[3]) }
     }
 }
 
@@ -413,12 +448,13 @@ impl Source for Pad {
         }
         // イベントは「短く押された終了ボタン」を拾うためだけに使い、状態はカーネルに直接聞く
         // （取りこぼし SYN_DROPPED があってもずれない）。
-        let mut quit = false;
+        let (mut quit, mut relax) = (false, false);
         match self.dev.fetch_events() {
             Ok(ev) => {
                 for e in ev {
                     if let EventSummary::Key(_, k, 1) = e.destructure() {
                         quit |= k == self.map.quit;
+                        relax |= k == self.map.relax;
                     }
                 }
             }
@@ -434,6 +470,8 @@ impl Source for Pad {
             }),
             enable: keys.contains(self.map.enable),
             quit: quit || keys.contains(self.map.quit),
+            stand: keys.contains(self.map.stand),
+            relax,
         })
     }
 }
@@ -468,22 +506,22 @@ impl Drop for ZeroOnDrop {
 }
 
 fn run_loop<S: Source>(
-    src: S,
+    mut src: Option<S>,
     mut reopen: impl FnMut() -> Option<S>,
     out: Arc<Mutex<PadOut>>,
+    relax: &AtomicU32,
     quit: &AtomicBool,
     clamp: &CmdClamp,
     (poll, retry): (Duration, Duration),
 ) {
     let _zero = ZeroOnDrop(out.clone());
-    let mut src = Some(src);
     let mut gate = Gate::default();
     while !quit.load(Ordering::Relaxed) {
         let Some(s) = src.as_mut() else {
             src = reopen();
             if src.is_some() {
                 gate = Gate::default();
-                eprintln!("\r\npolicy: ゲームパッドが戻りました（許可ボタンを一度離すと効きます）\r");
+                eprintln!("\r\npolicy: ゲームパッドがつながりました（許可ボタンを一度離すと効きます）\r");
             } else {
                 std::thread::sleep(retry);
             }
@@ -495,7 +533,10 @@ fn run_loop<S: Source>(
                     quit.store(true, Ordering::Relaxed);
                     break;
                 }
-                set(&out, PadOut { cmd: gate.command(&f, clamp), enable: f.enable });
+                if f.relax {
+                    relax.fetch_add(1, Ordering::Relaxed);
+                }
+                set(&out, gate.output(&f, clamp));
                 std::thread::sleep(poll);
             }
             Err(e) => {
@@ -507,19 +548,39 @@ fn run_loop<S: Source>(
     }
 }
 
+/// どのパッドを使うか。`pad` が無ければ、つながるのを待って使い始める。
+pub(crate) struct PadStart {
+    pub pad: Option<Pad>,
+    pub want: Option<String>,
+    pub map: Map,
+}
+
 pub(crate) fn spawn(
-    pad: Pad,
+    start: PadStart,
     out: Arc<Mutex<PadOut>>,
+    relax: Arc<AtomicU32>,
     quit: Arc<AtomicBool>,
     clamp: CmdClamp,
 ) -> std::thread::JoinHandle<()> {
+    let PadStart { pad, want, map } = start;
     eprintln!(
-        "policy: ゲームパッド {} — {:?} を押している間だけ動く、{:?} = 終了（立位に戻して脱力）\r",
-        pad.label, pad.map.enable, pad.map.quit
+        "policy: ゲームパッド {} — {:?} を押している間だけ動く、{:?} = ブレーキで沈めて脱力、{:?} = 終了（伏せて脱力）\r",
+        pad.as_ref().map_or("（接続待ち）", |p| p.label.as_str()),
+        map.enable,
+        map.relax,
+        map.quit
     );
-    let (id, map) = (pad.id.clone(), pad.map.clone());
+    let mut id = pad.as_ref().map(|p| p.id.clone());
     std::thread::spawn(move || {
-        run_loop(pad, || Pad::reopen(&id, &map), out, &quit, &clamp, (POLL, REOPEN));
+        let reopen = || match &id {
+            Some(id) => Pad::reopen(id, &map),
+            None => {
+                let p = Pad::open(want.as_deref(), map.clone()).ok()?;
+                id = Some(p.id.clone());
+                Some(p)
+            }
+        };
+        run_loop(pad, reopen, out, &relax, &quit, &clamp, (POLL, REOPEN));
     })
 }
 
@@ -590,8 +651,8 @@ pub(crate) fn monitor(args: &[String]) -> Result<(), String> {
         let f = pad.poll().map_err(|e| format!("切断: {e}"))?;
         if last != Some(f) {
             println!(
-                "    → vx {:+.2}  vy {:+.2}  wz {:+.2}  許可 {}  終了 {}",
-                f.axes[0], f.axes[1], f.axes[2], f.enable, f.quit
+                "    → vx {:+.2}  vy {:+.2}  wz {:+.2}  高さ {:+.2}  許可 {}  立つ {}  沈む {}  終了 {}",
+                f.axes[0], f.axes[1], f.axes[2], f.axes[3], f.enable, f.stand, f.relax, f.quit
             );
             last = Some(f);
         }
@@ -607,9 +668,27 @@ mod tests {
     fn clamp() -> CmdClamp {
         Arc::new(|c| [c[0].clamp(-0.1, 0.2), c[1].clamp(-0.3, 0.3), c[2].clamp(-0.5, 0.5)])
     }
-    fn frame(axes: [f64; 3], enable: bool) -> Frame {
-        Frame { axes, enable, quit: false }
+    fn frame([x, y, w]: [f64; 3], enable: bool) -> Frame {
+        Frame { axes: [x, y, w, 0.0], enable, ..Default::default() }
     }
+
+    #[test]
+    fn stand_and_height_need_the_enable_button() {
+        let (mut g, c) = (Gate::default(), clamp());
+        let f = |enable, h| Frame { axes: [0.0, 0.0, 0.0, h], enable, stand: true, ..Default::default() };
+        assert_eq!(g.output(&f(true, 0.0), &c), PadOut { enable: true, ..Default::default() }, "接続直後は効かない");
+        assert_eq!(g.output(&f(false, 0.0), &c), PadOut::default());
+        assert_eq!(g.output(&f(true, -1.0), &c), PadOut { enable: true, stand: true, height: Some(-1.0), ..Default::default() });
+        assert_eq!(g.output(&f(false, -1.0), &c), PadOut::default(), "離したら高さは動かさない");
+    }
+
+    #[test]
+    fn dualsense_map_is_complete() {
+        let m = Map::parse("dualsense").unwrap();
+        assert_eq!(m.axes[3], (AbsoluteAxisCode::ABS_RZ, -1.0));
+        assert_eq!(m.keys(), [KeyCode::BTN_WEST, KeyCode::BTN_TR2, KeyCode::BTN_NORTH, KeyCode::BTN_C]);
+    }
+
 
     #[test]
     fn bdaddr_is_reversed() {
@@ -629,7 +708,7 @@ mod tests {
     fn gate_waits_for_centred_sticks_after_connect() {
         let clamp = clamp();
         let mut g = Gate::default();
-        let f = |x: f64, enable| Frame { axes: [x, 0.0, 0.0], enable, quit: false };
+        let f = |x: f64, enable| frame([x, 0.0, 0.0], enable);
         // Kernel reports raw 0 (= full deflection on 0..65535) until the first input report.
         g.command(&f(1.0, false), &clamp);
         assert_eq!(g.command(&f(1.0, true), &clamp), [0.0; 3]);
@@ -722,7 +801,7 @@ mod tests {
             tries += 1;
             if tries < 3 { None } else { second.take() }
         };
-        run_loop(first, reopen, cmd.clone(), &quit, &clamp(), (Duration::ZERO, Duration::ZERO));
+        run_loop(Some(first), reopen, cmd.clone(), &AtomicU32::new(0), &quit, &clamp(), (Duration::ZERO, Duration::ZERO));
         assert!(quit.load(Ordering::Relaxed));
         assert_eq!(*at_reopen.lock().unwrap(), [0.0; 3]);
         let z = [0.0; 3];
@@ -741,7 +820,7 @@ mod tests {
         };
         let c2 = cmd.clone();
         let r = std::thread::spawn(move || {
-            run_loop(s, || None, c2, &AtomicBool::new(false), &clamp(), (Duration::ZERO, Duration::ZERO))
+            run_loop(Some(s), || None, c2, &AtomicU32::new(0), &AtomicBool::new(false), &clamp(), (Duration::ZERO, Duration::ZERO))
         })
         .join();
         assert!(r.is_err());
