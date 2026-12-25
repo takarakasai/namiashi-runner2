@@ -40,6 +40,8 @@ use crate::operator::{Action, Operator};
 
 /// 推論と指令の周期（学習時の decimation 4 × 5 ms）。
 pub(crate) const CONTROL_DT: f64 = 0.02;
+/// これより傾いていたら立ち始めない（転倒停止の後に、転んだまま立とうとしない）。
+const STAND_TILT_RAD: f64 = 15.0_f64.to_radians();
 /// 傾きの中断 [rad]。速度 0 のブレーキで沈めてから脱力する。
 pub(crate) const TILT_ABORT_RAD: f64 = 45.0_f64.to_radians();
 /// 終了の前に、速度 0 の方策で足踏みを止めて揺れを収める周期数（1.5 s）。
@@ -73,6 +75,8 @@ pub(crate) struct Args {
     pub cmd0: [f64; 3],
     pub wz_max: f64,
     pub vx_max: Option<f64>,
+    /// 後退だけの上限（正の値）。`vx_max` より狭いときだけ効く。
+    pub vx_back_max: Option<f64>,
     /// 左右移動の上限 [m/s]（`--vy-max`）。省略時は学習範囲まで。
     pub vy_max: Option<f64>,
     pub duration: Option<f64>,
@@ -128,7 +132,7 @@ impl Smoother {
 
 fn usage() -> String {
     "usage: namiashi-run policy --model policy.onnx [--robot robots/namiashi.toml] [--sim]\n\
-     \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--vy-max V] [--duration S] [--hold]\n\
+     \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--vx-back-max V] [--vy-max V] [--duration S] [--hold]\n\
      \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
      \x20  [--sbus] [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
      \x20  nrl の高さ指令つきだけ: [--height 0.245]\n\
@@ -151,6 +155,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         cmd0: [0.0; 3],
         wz_max: f64::NAN, // 契約確定後に埋める
         vx_max: None,
+        vx_back_max: None,
         vy_max: None,
         duration: None,
         hold: false,
@@ -201,6 +206,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                 }
             }
             "--vx-max" => out.vx_max = Some(num(&mut it, "--vx-max")?),
+            "--vx-back-max" => out.vx_back_max = Some(num(&mut it, "--vx-back-max")?),
             "--vy-max" => out.vy_max = Some(num(&mut it, "--vy-max")?),
             "--duration" => out.duration = Some(num(&mut it, "--duration")?),
             "--hold" => out.hold = true,
@@ -355,7 +361,7 @@ pub(crate) type CmdClamp = Arc<dyn Fn([f64; 3]) -> [f64; 3] + Send + Sync>;
 
 pub(crate) fn cmd_clamp(a: &Args, ctl: &Controller) -> CmdClamp {
     let wz_max = a.wz_max.abs();
-    let (vx_max, vy_max) = (a.vx_max, a.vy_max);
+    let (vx_max, vx_back_max, vy_max) = (a.vx_max, a.vx_back_max, a.vy_max);
     let nrl = match ctl {
         Controller::Nrl(n) => Some(n.c.clone()),
         Controller::Ref(_) => None,
@@ -367,6 +373,9 @@ pub(crate) fn cmd_clamp(a: &Args, ctl: &Controller) -> CmdClamp {
         };
         if let Some(m) = vx_max {
             c[0] = c[0].clamp(-m.abs(), m.abs());
+        }
+        if let Some(m) = vx_back_max {
+            c[0] = c[0].max(-m.abs());
         }
         if let Some(m) = vy_max {
             c[1] = c[1].clamp(-m.abs(), m.abs());
@@ -753,9 +762,9 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         return Err("まだ読めていない軸があります（配線・電源を確認）".into());
     }
     let (inp0, tilt0) = obs_input(&obs)?;
-    if tilt0 > TILT_ABORT_RAD {
+    if tilt0 > STAND_TILT_RAD {
         plant.disarm()?;
-        return Err(format!("起動時の傾きが {:.0}° — 機体を水平にしてから", tilt0.to_degrees()));
+        return Err(format!("胴体が {:.0}° 傾いているので立ちません — 機体を水平に伏せてください", tilt0.to_degrees()));
     }
     let start_isaac = inp0.joint_q_isaac;
     let default_isaac = ctl.default_pose_isaac();

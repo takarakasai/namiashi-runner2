@@ -25,7 +25,7 @@ StartLimitIntervalSec=0
 Type=simple
 User=takara
 SupplementaryGroups=dialout
-ExecStart=/home/takara/work/namiashi-runner2/scripts/run_policy.sh --sbus --vx-max 0.2 --vy-max 0 --wz-max 0.5 --smooth 0.5 --heading-hold 2 0.5 --record /home/takara/work/logs/svc.csv
+ExecStart=/home/takara/work/namiashi-runner2/scripts/run_policy.sh --sbus --vx-max 0.2 --vx-back-max 0.1 --vy-max 0 --wz-max 0.5 --smooth 0.5 --heading-hold 2 0.5 --record /home/takara/work/logs/svc.csv
 # CH5 脱力での正常終了でも、もう一度待ち受けに戻る。
 Restart=always
 RestartSec=2

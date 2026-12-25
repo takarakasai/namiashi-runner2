@@ -126,6 +126,7 @@ cargo run --release -- policy --contract nrl --model MODEL.onnx --keys --vx-max 
 - リズム信号の位相 φ は開始時 0。指令の速さ s = |v_xy| + 0.15|wz| が 0.05 を超えるときだけ進む（止まると止まる）。
   歩調は 0.1 m/s で 3 Hz、0.3〜0.4 m/s で 2 Hz、0.75 m/s で 3 Hz（式と値は MODEL.nrl.json、T14〜 は f_low 3.5）。
 - 指令の範囲は MODEL.nrl.json（T15〜 は vx ±0.75、vy ±0.3、wz ±1.0）でクランプ。`--vx-max` / `--vy-max` / `--wz-max` でさらに絞れる。
+- **T22 の後退は 0.1 m/s まで（`--vx-back-max 0.1`）。** 実機の転倒停止 4 回（2026-12-25）はすべて 0.15 m/s 以上の後退の途中か直後だった。
 - 状態表示に `ramp=(…) φ=…` が出る（ランプ後の指令と位相）。立ち止まると φ が止まる。
 - `cargo test nrl` が、namiashi_rl の MuJoCo sim2sim（Python）で回した T18 の 230 tick と同じ q_des を出すことを
   確かめる（`tests/fixtures/nrl/`、ずれ < 1e-4 rad）。
@@ -247,8 +248,8 @@ bluetoothctl                        # power on / agent on / default-agent / scan
 電源投入だけで待ち受けるサービスは `doc/namiashi-policy.service`。
 
 ```sh
-scripts/run_policy.sh --gamepad --vx-max 0.2 --vy-max 0 --wz-max 0.5 --smooth 0.5 --heading-hold 2 0.5 --duration 60 --record ~/walk.csv
-scripts/run_policy.sh --sbus    --vx-max 0.2 --vy-max 0 --wz-max 0.5 --smooth 0.5 --heading-hold 2 0.5 --duration 60 --record ~/walk.csv
+scripts/run_policy.sh --gamepad --vx-max 0.2 --vx-back-max 0.1 --vy-max 0 --wz-max 0.5 --smooth 0.5 --heading-hold 2 0.5 --duration 60 --record ~/walk.csv
+scripts/run_policy.sh --sbus    --vx-max 0.2 --vx-back-max 0.1 --vy-max 0 --wz-max 0.5 --smooth 0.5 --heading-hold 2 0.5 --duration 60 --record ~/walk.csv
 ```
 
 ## 7. 新しい機体の初日（2026-12-22 ごろ、namiashi_rl の T19 / T22）
