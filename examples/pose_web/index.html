@@ -1,0 +1,47 @@
+<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>namiashi 姿勢モニタ</title>
+<style>
+*{box-sizing:border-box}body{margin:0;height:100vh;display:flex;font:14px system-ui,sans-serif;background:#14181d;color:#e4e8ec}
+#v{flex:1;min-width:0;position:relative}#p{width:440px;overflow:auto;padding:14px;background:#1c2229}
+@media(max-width:850px){body{flex-direction:column}#v{flex:none;height:50vh}#p{width:auto;flex:1}}
+h2{font-size:14px;margin:14px 0 6px}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+td,th{padding:3px 5px;text-align:right;border-bottom:1px solid #303943}td:first-child,th:first-child{text-align:left}th{color:#9caab8;font-weight:500}
+.mv td{background:#5a4a12}.bad td{color:#ff8a80}button{background:#303b47;color:inherit;border:0;border-radius:5px;padding:7px 10px;margin:2px;cursor:pointer}button.on{background:#2368a8}
+#s{padding:7px 9px;border-radius:5px;background:#274d31}#s.ng{background:#7a2a26}.n{color:#b6c0ca;font-size:12px;line-height:1.5}
+</style><script type="importmap">{"imports":{"three":"/three.js"}}</script></head><body>
+<div id="v"></div><div id="p"><div id="s" class="ng">接続中…</div>
+<h2>胴体の姿勢 [°]</h2><table><tr><th></th><th>roll</th><th>pitch</th><th>yaw</th></tr><tr id="m"></tr><tr id="w"></tr></table>
+<h2>関節角 [°]</h2><table><thead><tr><th>関節</th><th>現在</th><th>最小</th><th>最大</th><th>範囲</th><th>温度</th></tr></thead><tbody id="j"></tbody></table>
+<p><button id="rst">最小・最大をリセット</button><button id="yaw">ヨーを正面に</button><button id="fold">表示だけ折り畳みに合わせる</button></p>
+<p class="n">黄色はいま動いている関節です。ゼロ点は未校正なので、絶対角は実物と合いません。「折り畳みに合わせる」は、いまの姿勢を hip 0° / thigh 74.5° / calf −149° とみなして描画だけをずらします。表の値と実機の設定は変わりません。赤い球が前側です。</p></div>
+<script type="module">
+import * as T from 'three';import {OrbitControls} from '/orbit.js';
+const $=i=>document.getElementById(i),D=180/Math.PI,L=['FL','FR','RL','RR'],K=['hip','thigh','calf'],box=$('v');
+const sc=new T.Scene();sc.background=new T.Color(0x14181d);const cam=new T.PerspectiveCamera(40,1,.01,20);cam.up.set(0,0,1);cam.position.set(.75,.75,.45);
+const R=new T.WebGLRenderer({antialias:true});R.setPixelRatio(Math.min(devicePixelRatio,2));box.append(R.domElement);
+const oc=new OrbitControls(cam,R.domElement);
+sc.add(new T.HemisphereLight(0xffffff,0x445566,2.2));const dl=new T.DirectionalLight(0xffffff,2);dl.position.set(1,1,2);sc.add(dl);
+const g=new T.GridHelper(2,20,0x52606e,0x2c353e);g.rotation.x=Math.PI/2;g.position.z=-.32;sc.add(g);
+const yawG=new T.Group(),root=new T.Group();sc.add(yawG);yawG.add(root);root.add(new T.AxesHelper(.15));
+const nose=new T.Mesh(new T.SphereGeometry(.012),new T.MeshStandardMaterial({color:0xff4433}));nose.position.set(.2,0,0);root.add(nose);
+new ResizeObserver(()=>{const w=box.clientWidth,h=box.clientHeight;R.setSize(w,h);cam.aspect=w/h;cam.updateProjectionMatrix()}).observe(box);
+const n3=s=>(s||'0 0 0').trim().split(/\s+/).map(Number),pose=(o,e)=>{if(!e)return;o.position.set(...n3(e.getAttribute('xyz')));const [r,p,y]=n3(e.getAttribute('rpy'));o.rotation.set(r,p,y,'ZYX')};
+const cache={},stl=u=>cache[u]??=fetch(u).then(r=>{if(!r.ok)throw Error(u);return r.arrayBuffer()}).then(b=>{const d=new DataView(b),n=d.getUint32(80,true),a=new Float32Array(n*9);for(let i=0;i<n;i++)for(let k=0;k<9;k++)a[i*9+k]=d.getFloat32(84+i*50+12+k*4,true);const G=new T.BufferGeometry();G.setAttribute('position',new T.BufferAttribute(a,3));G.computeVertexNormals();return G});
+const kid=(e,n)=>[...e.children].filter(c=>c.tagName===n),J={},links={};
+const ready=fetch('/robot.urdf').then(r=>r.text()).then(async x=>{const r=new DOMParser().parseFromString(x,'application/xml').documentElement,jobs=[];
+ for(const l of kid(r,'link')){const o=links[l.getAttribute('name')]=new T.Group(),nm=l.getAttribute('name');
+  for(const v of kid(l,'visual')){const q=kid(v,'geometry')[0].children[0],or=kid(v,'origin')[0],col=/calf|foot/.test(nm)?0xe59b3a:/thigh/.test(nm)?0x5aa2d8:/hip/.test(nm)?0x8793a0:0xc6ccd2,mat=new T.MeshStandardMaterial({color:col,roughness:.65,metalness:.1});
+   const add=G=>{const m=new T.Mesh(G,mat);pose(m,or);o.add(m)};
+   if(q.tagName==='mesh')jobs.push(stl('/meshes/'+q.getAttribute('filename').split('/').pop()).then(add));else if(q.tagName==='sphere')add(new T.SphereGeometry(+q.getAttribute('radius'),20,14));else if(q.tagName==='box')add(new T.BoxGeometry(...n3(q.getAttribute('size'))))}}
+ for(const j of kid(r,'joint')){const f=new T.Group(),m=new T.Group();pose(f,kid(j,'origin')[0]);f.add(m);m.add(links[kid(j,'child')[0].getAttribute('link')]);links[kid(j,'parent')[0].getAttribute('link')].add(f);if(j.getAttribute('type')==='revolute')J[j.getAttribute('name')]={m,ax:new T.Vector3(...n3(kid(j,'axis')[0].getAttribute('xyz')))}}
+ root.add(links.trunk);await Promise.all(jobs);window.modelReady=true}).catch(e=>{$('s').textContent='モデルを読めません: '+e.message;$('s').className='ng'});
+const st=L.flatMap((l,i)=>K.map((k,n)=>{const tr=document.createElement('tr');tr.innerHTML=`<td>${l} ${k}</td>`+'<td></td>'.repeat(5);$('j').append(tr);return{l,k,i,n,tr,lo:1/0,hi:-1/0,prev:null,mv:0,off:0}}));
+let cur=null,at=0,yaw0=0,fold=false;const f1=x=>(x*D).toFixed(1);
+$('rst').onclick=()=>st.forEach(s=>{s.lo=1/0;s.hi=-1/0});$('yaw').onclick=()=>{if(cur)yaw0=cur.rpy[2]};
+$('fold').onclick=()=>{if(!cur?.q)return;fold=!fold;st.forEach(s=>s.off=fold?[0,1.3,-2.6][s.n]-cur.q[s.i][s.n]:0);$('fold').className=fold?'on':''};
+new EventSource('/events').onmessage=e=>{const d=JSON.parse(e.data);if(!d.q)return;cur=d;at=performance.now();for(const s of st){const q=d.q[s.i][s.n],ok=d.ok[s.i][s.n];if(ok){s.lo=Math.min(s.lo,q);s.hi=Math.max(s.hi,q);if(s.prev===null||Math.abs(q-s.prev)>.012){s.prev=q;s.mv=at}}}};
+setInterval(()=>{const now=performance.now();if(!cur||now-at>1000){$('s').className='ng';$('s').textContent='データが来ていません（表示は最後の値です）';return}
+ const all=cur.ok.flat().every(Boolean);$('s').className=all&&cur.imu_ok?'':'ng';$('s').textContent=(cur.demo?'デモデータ（実機ではありません） ':'実機 ')+(all?'12 軸 OK':'⚠ 読めない軸あり')+' / '+(cur.imu_ok?'IMU OK':'⚠ IMU 途絶')+' / '+cur.bus.map((b,i)=>L[i]+' '+b[0].toFixed(0)+'Hz').join(' ');
+ const row=(n,a)=>`<td>${n}</td>`+(a?a.map(x=>`<td>${f1(x)}</td>`).join(''):'<td>-</td>'.repeat(3));$('m').innerHTML=row('Madgwick',cur.rpy);$('w').innerHTML=row('IMU 内蔵',cur.wit);
+ for(const s of st){const c=s.tr.children,h=s.hi>=s.lo;c[1].textContent=f1(cur.q[s.i][s.n]);c[2].textContent=h?f1(s.lo):'-';c[3].textContent=h?f1(s.hi):'-';c[4].textContent=h?f1(s.hi-s.lo):'-';c[5].textContent=cur.temp[s.i][s.n].toFixed(0);s.tr.className=!cur.ok[s.i][s.n]?'bad':now-s.mv<400&&now>1500?'mv':''}},100);
+const tick=()=>{requestAnimationFrame(tick);if(cur){const [w,x,y,z]=cur.quat;root.quaternion.set(x,y,z,w);yawG.rotation.z=-yaw0;for(const s of st){const j=J[`${s.l}_${s.k}_joint`];if(j)j.m.quaternion.setFromAxisAngle(j.ax,cur.q[s.i][s.n]+s.off)}}oc.update();R.render(sc,cam)};tick();
+</script></body></html>
