@@ -38,7 +38,7 @@ const MAP_XBOX: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,h=-ABS_RY,enable=BTN_TL,q
 
 /// DualSense を hid-generic で見たときの並び（hid-playstation 無し）。enable = L1、quit = OPTIONS、
 /// stand = △、relax = ○（ボタンは □ × ○ △ L1 R1 L2 R2 … の順に BTN_SOUTH から並ぶ）。
-const MAP_DUALSENSE: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_Z,h=-ABS_RZ,enable=BTN_WEST,quit=BTN_TR2,stand=BTN_NORTH,relax=BTN_C";
+const MAP_DUALSENSE: &str = "vx=-ABS_Y,vy=-ABS_Z,wz=-ABS_X,h=-ABS_RZ,enable=BTN_WEST,quit=BTN_TR2,stand=BTN_NORTH,relax=BTN_C";
 
 /// 軸とボタンの割り当て。軸は (コード, 向き)。
 #[derive(Clone, Debug, PartialEq)]
@@ -685,7 +685,9 @@ mod tests {
     #[test]
     fn dualsense_map_is_complete() {
         let m = Map::parse("dualsense").unwrap();
-        assert_eq!(m.axes[3], (AbsoluteAxisCode::ABS_RZ, -1.0));
+        use AbsoluteAxisCode as A;
+        // 左スティック = 前後・旋回、右スティック = 横・高さ
+        assert_eq!(m.axes, [(A::ABS_Y, -1.0), (A::ABS_Z, -1.0), (A::ABS_X, -1.0), (A::ABS_RZ, -1.0)]);
         assert_eq!(m.keys(), [KeyCode::BTN_WEST, KeyCode::BTN_TR2, KeyCode::BTN_NORTH, KeyCode::BTN_C]);
     }
 
