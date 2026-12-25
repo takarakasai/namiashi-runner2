@@ -36,9 +36,9 @@ const MAP_SWITCH: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,h=-ABS_RY,enable=BTN_TL
 /// Xbox 系の並び（xpad ドライバ・hid-nintendo など）。enable = L1、quit = START / ＋。
 const MAP_XBOX: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,h=-ABS_RY,enable=BTN_TL,quit=BTN_START,stand=BTN_NORTH,relax=BTN_EAST";
 
-/// DualSense を hid-generic で見たときの並び（hid-playstation 無し）。enable = L1、quit = OPTIONS、
+/// DualSense を hid-generic で見たときの並び（hid-playstation 無し）。enable = L1、swap = L2、quit = OPTIONS、
 /// stand = △、relax = ○（ボタンは □ × ○ △ L1 R1 L2 R2 … の順に BTN_SOUTH から並ぶ）。
-const MAP_DUALSENSE: &str = "vx=-ABS_Y,vy=-ABS_Z,wz=-ABS_X,h=-ABS_RZ,enable=BTN_WEST,quit=BTN_TR2,stand=BTN_NORTH,relax=BTN_C";
+const MAP_DUALSENSE: &str = "vx=-ABS_Y,vy=-ABS_Z,wz=-ABS_X,h=-ABS_RZ,enable=BTN_WEST,swap=BTN_TL,quit=BTN_TR2,stand=BTN_NORTH,relax=BTN_C";
 
 /// 軸とボタンの割り当て。軸は (コード, 向き)。
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +46,8 @@ pub(crate) struct Map {
     /// vx, vy, wz, 高さ
     axes: [(AbsoluteAxisCode, f64); 4],
     enable: KeyCode,
+    /// 許可ボタンの代わりに押すと、横と旋回のスティックを入れ替えて動く。
+    swap: Option<KeyCode>,
     quit: KeyCode,
     stand: KeyCode,
     relax: KeyCode,
@@ -68,6 +70,7 @@ impl Map {
                 (AbsoluteAxisCode::ABS_RY, -1.0),
             ],
             enable: KeyCode::BTN_TL,
+            swap: None,
             quit: KeyCode::BTN_TR2,
             stand: KeyCode::BTN_NORTH,
             relax: KeyCode::BTN_EAST,
@@ -86,6 +89,10 @@ impl Map {
                     m.enable = key(v.trim())?;
                     continue;
                 }
+                "swap" => {
+                    m.swap = Some(key(v.trim())?);
+                    continue;
+                }
                 "quit" => {
                     m.quit = key(v.trim())?;
                     continue;
@@ -98,7 +105,7 @@ impl Map {
                     m.relax = key(v.trim())?;
                     continue;
                 }
-                other => return Err(format!("--gamepad-map: 知らない項目 {other:?}（vx vy wz h enable quit stand relax）")),
+                other => return Err(format!("--gamepad-map: 知らない項目 {other:?}（vx vy wz h enable swap quit stand relax）")),
             };
             let v = v.trim();
             let (sign, name) = v.strip_prefix('-').map_or((1.0, v), |n| (-1.0, n));
@@ -107,13 +114,22 @@ impl Map {
         }
         let keys = m.keys();
         if (1..keys.len()).any(|i| keys[..i].contains(&keys[i])) {
-            return Err("--gamepad-map: enable / quit / stand / relax に同じボタンがあります".into());
+            return Err("--gamepad-map: enable / swap / quit / stand / relax に同じボタンがあります".into());
         }
         Ok(m)
     }
 
-    fn keys(&self) -> [KeyCode; 4] {
-        [self.enable, self.quit, self.stand, self.relax]
+    fn keys(&self) -> Vec<KeyCode> {
+        [self.enable, self.quit, self.stand, self.relax].into_iter().chain(self.swap).collect()
+    }
+
+    /// 押されているボタンから、動いてよいかと、スティックの割り当て（入れ替えボタンが優先）。
+    fn steer(&self, mut axes: [f64; 4], held: impl Fn(KeyCode) -> bool) -> ([f64; 4], bool) {
+        let swap = self.swap.is_some_and(&held);
+        if swap {
+            axes.swap(1, 2);
+        }
+        (axes, swap || held(self.enable))
     }
 
     /// デバイスに無いコードの名前。
@@ -463,12 +479,14 @@ impl Source for Pad {
         }
         let keys = self.dev.get_key_state()?;
         let abs = self.dev.get_abs_state()?;
+        let axes = self.map.axes.map(|(c, sign)| {
+            let a = abs[c.0 as usize];
+            sign * normalize(a.value, a.minimum, a.maximum)
+        });
+        let (axes, enable) = self.map.steer(axes, |k| keys.contains(k));
         Ok(Frame {
-            axes: self.map.axes.map(|(c, sign)| {
-                let a = abs[c.0 as usize];
-                sign * normalize(a.value, a.minimum, a.maximum)
-            }),
-            enable: keys.contains(self.map.enable),
+            axes,
+            enable,
             quit: quit || keys.contains(self.map.quit),
             stand: keys.contains(self.map.stand),
             relax,
@@ -564,9 +582,10 @@ pub(crate) fn spawn(
 ) -> std::thread::JoinHandle<()> {
     let PadStart { pad, want, map } = start;
     eprintln!(
-        "policy: ゲームパッド {} — {:?} を押している間だけ動く、{:?} = ブレーキで沈めて脱力、{:?} = 終了（伏せて脱力）\r",
+        "policy: ゲームパッド {} — {:?} を押している間だけ動く{}、{:?} = ブレーキで沈めて脱力、{:?} = 終了（伏せて脱力）\r",
         pad.as_ref().map_or("（接続待ち）", |p| p.label.as_str()),
         map.enable,
+        map.swap.map_or(String::new(), |k| format!("（{k:?} なら横と旋回を入れ替え）")),
         map.relax,
         map.quit
     );
@@ -688,7 +707,20 @@ mod tests {
         use AbsoluteAxisCode as A;
         // 左スティック = 前後・旋回、右スティック = 横・高さ
         assert_eq!(m.axes, [(A::ABS_Y, -1.0), (A::ABS_Z, -1.0), (A::ABS_X, -1.0), (A::ABS_RZ, -1.0)]);
-        assert_eq!(m.keys(), [KeyCode::BTN_WEST, KeyCode::BTN_TR2, KeyCode::BTN_NORTH, KeyCode::BTN_C]);
+        assert_eq!(m.keys(), [KeyCode::BTN_WEST, KeyCode::BTN_TR2, KeyCode::BTN_NORTH, KeyCode::BTN_C, KeyCode::BTN_TL]);
+    }
+
+    #[test]
+    fn swap_button_enables_and_exchanges_sideways_and_turning() {
+        let m = Map::parse("dualsense").unwrap();
+        let (l1, l2, ax) = (KeyCode::BTN_WEST, KeyCode::BTN_TL, [0.1, 0.2, 0.3, 0.4]);
+        let swapped = [0.1, 0.3, 0.2, 0.4];
+        assert_eq!(m.steer(ax, |_| false), (ax, false));
+        assert_eq!(m.steer(ax, |k| k == l1), (ax, true));
+        assert_eq!(m.steer(ax, |k| k == l2), (swapped, true));
+        assert_eq!(m.steer(ax, |k| k == l1 || k == l2), (swapped, true), "両方なら入れ替え");
+        assert_eq!(Map::parse("xbox").unwrap().steer(ax, |k| k == l1), (ax, false), "xbox に入れ替えは無い");
+        assert!(Map::parse("enable=BTN_TL,swap=BTN_TL").is_err());
     }
 
 

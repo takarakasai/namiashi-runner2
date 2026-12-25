@@ -203,6 +203,7 @@ bluetoothctl                        # power on / agent on / default-agent / scan
 | 横 | 左スティック左右（ABS_X） | 同じ | 右スティック左右（ABS_Z） |
 | 旋回 | 右スティック左右（ABS_RX） | 同じ | 左スティック左右（ABS_X） |
 | 許可（押している間だけ動く） | BTN_TL（推定では ZL） | BTN_TL（L） | BTN_WEST（L1） |
+| 許可 + 横と旋回の入れ替え（`swap=`） | なし | なし | BTN_TL（L2） |
 | 終了（立位に戻して脱力） | BTN_TR2（推定では ＋） | BTN_START（＋） | BTN_TR2（OPTIONS） |
 
 違っていれば `--gamepad-map vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,enable=BTN_TL,quit=BTN_START` のように書く
@@ -238,6 +239,7 @@ bluetoothctl                        # power on / agent on / default-agent / scan
 - `--sbus --gamepad` ならどちらか片方だけでも始められる（パッドは後からつながってもよい）。**プロポのリンクが無いとき**、
   パッドの許可ボタン + stand を 0.5 s 押すと立つ。その後プロポの電源を入れるとプロポが優先になり、**CH5 が脱力ならその場で沈む**。
 - DualSense: L1 + △ = 立つ、L1 + 左スティック = 前後・旋回、L1 + 右スティック = 左右で横・下げると低くなる（`--height-min`）、
+  L1 の代わりに L2 を押す（両方でも同じ）と、横と旋回のスティックが入れ替わる、
   ○ = ブレーキで沈む（L1 不要、プロポで操縦中も効く）、OPTIONS = 伏せて脱力。L1 を離すと速度 0、高さはそのまま。
 - 併用時の優先: ①リンクが生きているプロポの CH5（脱力はゲームパッドの操作中でも効く）②プロポのスティックが中立以外なら
   プロポだけ ③中立ならゲームパッド。足し合わせない。
