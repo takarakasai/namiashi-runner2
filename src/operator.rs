@@ -215,7 +215,8 @@ impl Operator {
     }
 
     /// 立つ操作（CH5 の 脱力 → 初期姿勢、またはパッドの許可ボタン + stand）を待つ。終了操作なら false。
-    pub(crate) fn wait_stand(&mut self) -> bool {
+    /// `each` は待っている間、毎回呼ばれる（状態の書き出し用）。
+    pub(crate) fn wait_stand(&mut self, mut each: impl FnMut(Option<bool>)) -> bool {
         if self.sbus.is_some() {
             eprintln!("policy: CH5 を脱力から初期姿勢（中段）へ動かすと励磁して立ちます\r");
         }
@@ -225,6 +226,7 @@ impl Operator {
         let (mut gate, mut held) = (StartGate::default(), 0);
         while !self.quit.load(Ordering::Relaxed) {
             let s = self.sbus.as_mut().map(Sbus::read);
+            each(s.map(|s| s.link));
             let by_radio = s.is_some_and(|s| gate.update(&s));
             let pad = *self.pad.lock().unwrap_or_else(|e| e.into_inner());
             held = if pad.stand && !s.is_some_and(|s| s.link) { held + 1 } else { 0 };
@@ -262,6 +264,12 @@ impl Operator {
     /// 動かしている側の高さのスティック（−1..1）。どちらも効いていなければ `None`（= 今の高さのまま）。
     pub(crate) fn height(&self) -> Option<f64> {
         self.height
+    }
+
+    /// いま効いている操縦（"propo" / "pad" / ""）と、プロポの電波の有無。
+    pub(crate) fn source(&self) -> (&'static str, Option<bool>) {
+        let link = self.last.map(|s| s.link);
+        (if self.arb.pad_drives { "pad" } else if link == Some(true) { "propo" } else { "" }, link)
     }
 
     /// 状態表示の断片。

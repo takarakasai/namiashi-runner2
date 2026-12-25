@@ -33,6 +33,7 @@ mod policy;
 mod policy_sim;
 mod prepare;
 mod soft_stop;
+mod telemetry;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

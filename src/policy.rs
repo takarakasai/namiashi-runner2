@@ -94,6 +94,8 @@ pub(crate) struct Args {
     pub delay_substeps: usize,
     /// 毎 tick の指令・実測を CSV に落とす（実機のステップ応答・現物合わせ用）。
     pub record: Option<String>,
+    /// 状態の書き出し先（`namiashi-dashboard` が読む）。
+    pub telemetry: Option<String>,
     /// 電源電圧の下限 [V]。割り続けたら伏せて終わる。
     pub low_voltage: Option<f64>,
     /// 立つ直前に、`prepare` で書いたゲインが残っているか確かめる。
@@ -139,7 +141,7 @@ impl Smoother {
 fn usage() -> String {
     "usage: namiashi-run policy --model policy.onnx [--robot robots/namiashi.toml] [--sim]\n\
      \x20  [--contract v12|v15|v16|v24|nrl] [--keys] [--vx V] [--vy V] [--wz V] [--wz-max 0.2] [--vx-max V] [--vx-back-max V] [--low-voltage V] [--vy-max V] [--vy-rate A] [--duration S] [--hold]\n\
-     \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
+     \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--telemetry /dev/shm/F] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
      \x20  [--sbus] [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
      \x20  nrl の高さ指令つきだけ: [--height 0.245] [--height-min 0.16]（プロポの CH3・パッドの h 軸を下げるとここまで低くなる）\n\
      \x20  目標角を均す: [--smooth 0.2..1]（1 = なし）\n\
@@ -175,6 +177,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         friction: None,
         delay_substeps: 0,
         record: None,
+        telemetry: None,
         require_prepared: false,
         low_voltage: None,
         heading_hold: None,
@@ -236,6 +239,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
             "--friction" => out.friction = Some(num(&mut it, "--friction")?),
             "--delay" => out.delay_substeps = num(&mut it, "--delay")? as usize,
             "--require-prepared" => out.require_prepared = true,
+            "--telemetry" => out.telemetry = Some(val(&mut it, "--telemetry")?.to_string()),
             "--record" => out.record = Some(val(&mut it, "--record")?.to_string()),
             "--heading-hold" => {
                 let kp = num(&mut it, "--heading-hold KP")?;
@@ -788,11 +792,27 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let clamp = cmd_clamp(&a, &ctl);
     let quit = Arc::new(AtomicBool::new(false));
     quit_on_signal(quit.clone());
-    let mut plant = Relaxing { plant, quit: quit.clone() };
+    let mut gear = [[1.0; 3]; 4];
+    if let Ok(s) = cfg.hardware.serial() {
+        for (g, name) in gear.iter_mut().zip(["FL", "FR", "RL", "RR"]) {
+            for b in s.legs.bus.iter().filter(|b| b.leg == name) {
+                for (g, m) in g.iter_mut().zip(&b.motors) {
+                    *g = m.gear_ratio_or(s.legs.gear_ratio);
+                }
+            }
+        }
+    }
+    let tele = crate::telemetry::Telemetry::start(a.telemetry.as_deref(), gear, a.low_voltage);
+    tele.phase("wait");
+    let mut plant = Relaxing { plant: crate::telemetry::Telling { plant, tele }, quit: quit.clone() };
     let mut op = (pad.is_some() || sbus.is_some())
         .then(|| Operator::start(pad, sbus, quit.clone(), clamp.clone()));
     if let Some(o) = op.as_mut() {
-        if !o.wait_stand() {
+        let seen = |link| {
+            plant.tele.drive(crate::telemetry::Drive { link, ..Default::default() });
+            plant.tell();
+        };
+        if !o.wait_stand(seen) {
             eprintln!("policy: 励磁せずに終了しました\r");
             return Ok(());
         }
@@ -870,6 +890,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
 
     // ── A: 実測姿勢 → 立位へランプ ──
     eprintln!("policy: 股を寄せてから立ちます（{} s、q / Ctrl-C でその場から沈めて脱力）\r", crate::soft_stop::STAND_SECS);
+    plant.tele.phase("stand");
     let ramp_n = (crate::soft_stop::STAND_SECS / CONTROL_DT) as u64;
     // ランプ中も CH5 の脱力と終了操作を見る。
     let mut relax = false;
@@ -896,6 +917,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
 
     // 立ち上がりの途中で止めたら、立位まで行かずにその場から沈めて脱力する。
     if relax || quit.load(Ordering::Relaxed) {
+        plant.tele.phase("sink");
         eprintln!("\r\npolicy: 立ち上がりを中止しました。ブレーキで沈めてから脱力します\r");
         crate::soft_stop::brake(
             &mut plant.plant,
@@ -939,6 +961,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         if a.hold { "--hold — 方策は走らせず立位を保持して観測だけ表示します" } else { "RUNNING" }
     );
 
+    plant.tele.phase(if a.hold { "hold" } else { "run" });
     // 終了操作・時間切れ・過熱では、踏み替えの途中から下ろすとふらつく。速度 0 が SETTLE_TICKS 続いてから抜ける。
     let mut ending = false;
     let mut height = match (a.height_min, &mut ctl) {
@@ -996,6 +1019,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             Some(sv) => sv.apply(obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0), cmd_user, CONTROL_DT),
             None => cmd_user,
         };
+        let (source, link) = op.as_ref().map_or(("", None), Operator::source);
+        plant.tele.drive(crate::telemetry::Drive { cmd: cmd_now, height: ctl.height(), source, link });
         let mut invalid = obs.any_unread();
         for i in 0..12 {
             if let Some(st) = obs.get(AxisId::new(i as u16)) {
@@ -1068,7 +1093,9 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
 
     // ── C: 終了。中断と CH5 はブレーキで沈めてから、通常終了は立位 → 伏せと下ろしてから脱力 ──
     let mut wait = || sleep_until_next(&mut tick);
+    plant.tele.drive(Default::default());
     if abort.is_some() || relax {
+        plant.tele.phase("sink");
         if relax {
             eprintln!("\r\npolicy: 脱力の操作（CH5 かパッド）です。ブレーキで沈めてから脱力します\r");
         }
@@ -1084,6 +1111,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         "\r\npolicy: 立位へ戻し、{}から脱力します\r",
         if prone.is_some() { "伏せまで下ろして" } else { "ブレーキで沈めて" }
     );
+    plant.tele.phase("lower");
     let (inp_end, _) = obs_input(&obs)?;
     let from = inp_end.joint_q_isaac;
     let down_n = (1.0 / CONTROL_DT) as u64;

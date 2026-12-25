@@ -22,4 +22,5 @@ echo "== 原点とゲインを確認します（モータは動きません）"
 ./target/release/namiashi-run prepare --robot $R --encoder-zero robots/namiashi_lw1.encoder_zero.txt --out $RUN \
   --pos 30 --hip-thigh-speed 10 --calf-speed 3 || { echo "中止しました。方策は動かしていません"; exit 1; }
 echo "== まもなく脚が動きます"
-exec ./target/release/namiashi-run policy --robot $RUN --require-prepared --contract nrl --model $MODEL "${in[@]}" "$@"
+# 状態はメモリ上のファイルへ（namiashi-dashboard が読む。居なくてもよい）
+exec ./target/release/namiashi-run policy --robot $RUN --telemetry /dev/shm/namiashi_state.json --require-prepared --contract nrl --model $MODEL "${in[@]}" "$@"

@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,"><title>namiashi ダッシュボード</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e9eaec,#101113);--card:light-dark(#fff,#191919);--ink:light-dark(#191919,#efefef);--sub:light-dark(#5c5c5c,#a3a3a3);--line:light-dark(#e1e1e1,#303030);--series:light-dark(#257de0,#338ced);--good:#0aac23;--warn:#fbb315;--crit:#dc3c3d}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,"Noto Sans JP",sans-serif;font-variant-numeric:tabular-nums}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:14px 18px 4px}
+h1{font-size:20px;margin:0}h2{font-size:14px;font-weight:600;margin:0 0 10px}
+.dot{display:inline-block;width:11px;height:11px;border-radius:50%;background:var(--sub);margin-right:7px}
+#phase{font-weight:600}
+main{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px;padding:10px 18px 24px;max-width:1500px;margin:auto}
+section{background:var(--card);border-radius:10px;padding:14px 16px}
+.w7{grid-column:span 7}.w6{grid-column:span 6}.w5{grid-column:span 5}.w4{grid-column:span 4}.w8{grid-column:span 8}
+@media(max-width:1000px){main{padding-inline:12px}main>section[class]{grid-column:1/-1}}
+#alerts{padding:0 18px;max-width:1500px;margin:auto}
+#alerts div{margin-top:8px;padding:9px 13px;border-radius:8px;background:var(--card);border:2px solid var(--warn)}#alerts .crit{border-color:var(--crit);font-weight:600}
+#view{position:relative;padding:0;height:400px;overflow:hidden}#view canvas{display:block}
+#view h2{position:absolute;left:16px;top:14px;pointer-events:none}#att{position:absolute;left:16px;bottom:12px;color:var(--sub);pointer-events:none}
+#yaw{position:absolute;right:12px;top:10px}
+@media(max-width:600px){#view{height:290px}td,th{padding:5px 3px;font-size:13px}td:first-child{white-space:nowrap}}
+#pct{font-size:68px;font-weight:700;line-height:1}#pct small{font-size:28px}
+.bar{height:14px;border-radius:7px;background:var(--line);margin:12px 0 14px;overflow:hidden}.bar i{display:block;height:100%;background:var(--series)}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px 14px;margin:0}dt{color:var(--sub);font-size:13px}dd{margin:0;font-size:18px;font-weight:600;overflow-wrap:anywhere}
+.n{color:var(--sub);font-size:13px;margin:12px 0 0}
+button,input{font:inherit;color:inherit;border-radius:7px;border:1px solid var(--line);background:var(--bg);min-height:40px;padding:6px 13px}button{cursor:pointer}input{width:92px;font-size:16px}
+:focus-visible{outline:2px solid var(--series);outline-offset:2px}
+details{margin-top:12px}summary{cursor:pointer;color:var(--sub)}form{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+.head{display:flex;justify-content:space-between;align-items:baseline;gap:10px}.head b{font-size:20px}
+svg{display:block;width:100%;height:150px;touch-action:pan-y}svg text{fill:var(--sub);font-size:12px}
+table{width:100%;border-collapse:collapse}th{font-weight:500;color:var(--sub);font-size:13px}td,th{text-align:right;padding:5px 6px;border-bottom:1px solid var(--line)}td:first-child,th:first-child{text-align:left}
+.hot{background:color-mix(in srgb,var(--warn) 35%,transparent)}.over{background:color-mix(in srgb,var(--crit) 45%,transparent);font-weight:700}
+#log{margin:0;padding:0;list-style:none;font-size:13px}#log li{padding:3px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.stale .live{opacity:.4}
+.stick{display:grid;grid-template-columns:58px 1fr 92px;align-items:center;gap:10px;margin:7px 0}.stick>span:last-child{text-align:right}
+.track{height:10px;background:var(--line);border-radius:5px;position:relative}.track i{position:absolute;top:0;bottom:0;background:var(--series);border-radius:3px}.track::after{content:"";position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:var(--sub)}
+</style><script type="importmap">{"imports":{"three":"/three.js"}}</script></head><body class="stale">
+<header><h1>namiashi</h1><span><i class="dot" id="dot"></i><span id="phase">接続中…</span></span><span id="who" style="color:var(--sub)"></span></header>
+<div id="alerts" role="status"></div>
+<main>
+<section class="w7" id="view"><h2>姿勢</h2><div id="att" class="live">–</div><button id="yaw">向きを正面に</button></section>
+<section class="w5"><h2>バッテリ <span id="src" style="color:var(--sub);font-weight:400"></span></h2>
+ <div id="pct">–</div><div class="bar"><i id="fill" style="width:0"></i></div>
+ <dl><div><dt>残り時間</dt><dd id="min">–</dd></div><div class="live"><dt>電圧</dt><dd id="volt">–</dd></div><div class="live"><dt>消費電力</dt><dd id="watt">–</dd></div><div><dt>使った量</dt><dd id="used">–</dd></div></dl>
+ <p class="n">残量・電力・使った量は計算による見積もりです。電流は測っていません。電圧だけが実測です。残り時間は、直近 1 分のペースが続いた場合です。</p>
+ <details><summary>見積もりを合わせる</summary>
+  <form id="ff"><button>満充電の電池に替えた</button><span class="n" style="margin:0">使った量を 0 に戻します</span></form>
+  <form id="cf"><label for="amps">待機中の電流</label><input id="amps" inputmode="decimal" placeholder="0.45"><span>A</span><button>合わせる</button></form>
+  <p class="n">電源装置につないで待機しているとき、電流計の値を入れます。モータ以外の電力（いま <span id="base">–</span>）が実測に合います。</p><p class="n" id="msg" role="status"></p></details></section>
+<section class="w6"><div class="head"><h2>消費電力（推定、W）</h2><b id="c1v" class="live">–</b></div><svg id="c1" role="img" aria-label="消費電力の推移"></svg></section>
+<section class="w6"><div class="head"><h2>電圧（V）</h2><b id="c2v" class="live">–</b></div><svg id="c2" role="img" aria-label="電圧の推移"></svg></section>
+<section class="w7 live"><h2>モータ</h2><div style="overflow-x:auto"><table><thead><tr><th>脚</th><th colspan="3">温度 ℃<br>股 / 腿 / 膝</th><th colspan="3">電流 A<br>股 / 腿 / 膝</th><th colspan="3">伏せとの差 °<br>股 / 腿 / 膝</th></tr></thead><tbody id="mot"></tbody></table></div></section>
+<section class="w5 live"><h2>操縦</h2><div id="st"></div><dl style="margin-top:14px"><div><dt>胴体の高さの目標</dt><dd id="hgt">–</dd></div><div><dt>プロポ</dt><dd id="rc">–</dd></div><div><dt>ゲームパッド</dt><dd id="pad">–</dd></div></dl></section>
+<section class="w4"><h2>制御コンピュータ</h2><dl id="sys"></dl></section>
+<section class="w8"><h2>サービスのログ</h2><ul id="log"></ul></section>
+</main>
+<script type="module">
+const $=i=>document.getElementById(i),D=180/Math.PI,L=['FL','FR','RL','RR'],K=['hip','thigh','calf'],N={FL:'左前',FR:'右前',RL:'左後',RR:'右後'};
+const f=(x,n=1,u='')=>x==null||!isFinite(x)?'–':x.toFixed(n)+u,put=(i,t)=>{if($(i).textContent!==t)$(i).textContent=t};
+const dur=m=>m==null?'–':m>=60?`${Math.floor(m/60)} 時間 ${Math.round(m%60)} 分`:`${Math.round(m)} 分`;
+const P={wait:['待機中（脱力）','--sub'],stand:['立ち上がり中','--warn'],run:['歩行制御中','--good'],hold:['立位を保持中','--good'],lower:['伏せています','--warn'],sink:['ブレーキで沈めています','--warn']};
+let cur=null,at=0,yaw0=0;
+
+// ── グラフ（1 系列ずつ。x は「何分前」）
+let H=[];const css=n=>`var(${n})`;
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function chart(id,k,unit,span,limit){const el=$(id),W=el.clientWidth,h=150,l=38,r=8,t=8,b=22;if(!W)return;
+ const T=600,end=H.length?H.at(-1)[0]:0,pts=H.filter(p=>p[0]>end-T),v=pts.map(p=>p[k]).filter(x=>x!=null);
+ if(!v.length){el.innerHTML=`<text x="${W/2}" y="75" text-anchor="middle">まだ記録がありません</text>`;return}
+ let lo=k===1?Math.min(...v):0,hi=Math.max(...v);if(hi-lo<span){if(k===1){const m=(hi+lo)/2;lo=m-span/2;hi=m+span/2}else hi=lo+span}
+ const raw=(hi-lo)/3,e=10**Math.floor(Math.log10(raw)),s=[1,2,5,10].find(m=>m*e>=raw)*e;lo=Math.floor(lo/s)*s;hi=Math.ceil(hi/s)*s;
+ const x=q=>l+(q-end+T)/T*(W-l-r),y=q=>t+(hi-q)/(hi-lo)*(h-t-b);let o='';
+ for(let q=lo;q<=hi+s/9;q+=s)o+=`<line x1="${l}" x2="${W-r}" y1="${y(q)}" y2="${y(q)}" stroke="var(--line)"/><text x="${l-6}" y="${y(q)+4}" text-anchor="end">${q.toFixed(s<1?1:0)}</text>`;
+ for(const m of[10,5,0])o+=`<text x="${x(end-m*60)}" y="${h-5}" text-anchor="${m===10?'start':m?'middle':'end'}">${m?m+' 分前':'今'}</text>`;
+ if(limit!=null&&limit>lo&&limit<hi)o+=`<line x1="${l}" x2="${W-r}" y1="${y(limit)}" y2="${y(limit)}" stroke="var(--crit)" stroke-dasharray="5 4"/><text x="${W-r}" y="${y(limit)-5}" text-anchor="end">自動で伏せる ${limit} V</text>`;
+ let d='',pen=false,prev=0;for(const p of pts){if(p[k]==null){pen=false;continue}d+=(pen&&p[0]-prev<5?'L':'M')+x(p[0]).toFixed(1)+' '+y(p[k]).toFixed(1);pen=true;prev=p[0]}
+ el.innerHTML=o+`<path d="${d}" fill="none" stroke="var(--series)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><g class="hv"></g>`;
+ el._=(px)=>{const g=el.querySelector('.hv');if(px==null){g.innerHTML='';return}const q=pts.filter(p=>p[k]!=null).reduce((a,p)=>!a||Math.abs(x(p[0])-px)<Math.abs(x(a[0])-px)?p:a,null);if(!q)return;const X=x(q[0]),ago=Math.round(end-q[0]),lab=`${q[k].toFixed(k===1?2:0)} ${unit}・${ago<60?ago+' 秒前':Math.floor(ago/60)+' 分 '+ago%60+' 秒前'}`,left=X>W/2;
+  g.innerHTML=`<line x1="${X}" x2="${X}" y1="${t}" y2="${h-b}" stroke="var(--sub)"/><circle cx="${X}" cy="${y(q[k])}" r="4.5" fill="var(--series)" stroke="var(--card)" stroke-width="2"/><text x="${X+(left?-9:9)}" y="${t+12}" text-anchor="${left?'end':'start'}" style="fill:var(--ink);font-weight:600;paint-order:stroke;stroke:var(--card);stroke-width:5px">${esc(lab)}</text>`};if(el.px!=null)el._(el.px)}
+for(const i of['c1','c2']){const e=$(i);e.onpointermove=v=>{e.px=v.offsetX;e._?.(e.px)};e.onpointerleave=()=>{e.px=null;e._?.(null)}}
+const draw=()=>{chart('c1',2,'W',20);chart('c2',1,'V',1,cur?.s?.low_volt)};
+new ResizeObserver(draw).observe($('c1'));fetch('/history').then(r=>r.json()).then(h=>{H=[...h,...H.filter(p=>!h.length||p[0]>h.at(-1)[0])];draw()});
+
+// ── 値
+$('mot').innerHTML=L.map(l=>`<tr><td>${N[l]}</td>${'<td></td>'.repeat(9)}</tr>`).join('');
+$('st').innerHTML=['前後','横','旋回'].map(n=>`<div class="stick"><span>${n}</span><span class="track"><i></i></span><span></span></div>`).join('');
+function show(){const d=cur,s=d?.s,b=d?.b,live=!!d?.live&&performance.now()-at<2000,al=[];document.body.classList.toggle('stale',!live);
+ if(!d||performance.now()-at>=2000){put('phase','画面のデータが届いていません。ロボットの電源と Wi-Fi を確認してください');$('dot').style.background=css('--crit');$('alerts').replaceChildren();return}
+ const p=live?P[s.phase]??[s.phase,'--sub']:[d.sys?.service==='active'||d.sys?.service==='activating'?'支度中（まだ操縦を受け付けません）':'制御プログラムは止まっています','--sub'];put('phase',p[0]);$('dot').style.background=css(p[1]);
+ put('who',live&&s.phase==='run'?({propo:'プロポで操縦中',pad:'ゲームパッドで操縦中'}[s.source]??'操縦の入力なし'):'');
+ // 電池
+ const bat=b.on===true,left=Math.round(b.left*100);put('src',b.on==null?'電源は未確認':bat?'電池で動作中':'電源装置で動作中（消費は数えません）');
+ $('pct').innerHTML=b.on===false?'<span style="font-size:32px">電源装置</span>':`${left}<small> %</small>`;$('fill').style.width=(b.on===false?0:left)+'%';$('fill').style.background=css(left<=10?'--crit':left<=25?'--warn':'--series');
+ put('min',b.on===false?'–':dur(b.min));put('volt',f(s?.volt,2,' V'));put('watt',live?`${f(b.w,0,' W')}（${f(b.a,1,' A')}）`:'–');put('used',`${f(b.used_wh,1)} / ${f(b.cap_wh,1)} Wh`);put('base',f(b.base_w,1,' W'));put('c1v',live?f(b.w,0,' W'):'–');put('c2v',live?f(s?.volt,2,' V'):'–');
+ if(s){
+  if(live&&bat){const v=s.volt;if(s.low_volt&&v<s.low_volt)al.push([1,`電圧が ${f(v)} V です。すぐに電源を切り、充電してください`]);else if(s.low_volt&&v<s.low_volt+.5)al.push([1,`電圧が ${f(v)} V です。立てません。電源を切り、充電してください`]);else if(left<=20)al.push([0,`電池の残りが約 ${left} % です`])}
+  // モータ
+  const rows=$('mot').rows,off=[];let t70=[],bad=[],flt=[];L.forEach((l,i)=>K.forEach((k,j)=>{const c=rows[i].cells,t=s.temp[i][j],e=d.prone?(s.q[i][j]-d.prone[i][j])*D:null,far=e!=null&&Math.abs(e)>[6,6,5][j],nm=N[l]+['股','腿','膝'][j];
+   c[1+j].textContent=f(t,0);c[1+j].className=t>=65?'over':t>=50?'hot':'';c[4+j].textContent=f(Math.abs(s.iq[i][j]),1);c[7+j].textContent=e==null?'–':(e>0?'+':'')+e.toFixed(0);c[7+j].className=far&&s.phase==='wait'?'hot':'';
+   if(far)off.push(nm);if(t>=65)t70.push(`${nm} ${f(t,0)} ℃`);if(!s.ok[i][j])bad.push(nm);if(s.fault[i][j])flt.push(`${nm}（${s.fault[i][j]}）`)}));
+  if(live){if(t70.length)al.push([1,`モータが熱くなっています: ${t70.join('、')}。70 ℃ で自動的に伏せます`]);if(bad.length)al.push([1,`読めないモータがあります: ${bad.join('、')}`]);if(flt.length)al.push([1,`モータの異常: ${flt.join('、')}`]);if(s.imu_ms==null||s.imu_ms>300)al.push([1,'姿勢センサの値が届いていません']);
+   if(s.phase==='wait'&&off.length)al.push([0,`伏せ姿勢からずれています: ${off.join('、')}。脚の下のケーブルなどを確認してください`])}
+  if(s.rpy)put('att',`左右 ${f(s.rpy[0]*D)}°　前後 ${f(s.rpy[1]*D)}°　向き ${f((s.rpy[2]-yaw0)*D,0)}°`);
+  // 操縦
+  const mx=[.2,.15,.7],u=['m/s','m/s','rad/s'];[...$('st').children].forEach((e,i)=>{const v=s.cmd[i],w=Math.min(1,Math.abs(v)/mx[i])*50,b=e.querySelector('i'),right=i===0?v>0:v<0;b.style.width=w+'%';b.style.left=(right?50:50-w)+'%';e.lastChild.textContent=(v>0?'+':'')+v.toFixed(2)+' '+u[i]});
+  put('hgt',s.height==null?'–':f(s.height*100,1,' cm'));put('rc',s.link==null?'–':s.link?'つながっています':'電波なし')}
+ // SBC
+ const y=d.sys;if(y){put('pad',y.pads.length?'つながっています':'未接続');
+  const it=[['温度',f(y.cpu_c,0,' ℃')],['負荷',y.load==null?'–':`${f(y.load/(y.cores||1)*100,0)} %`],['メモリ',f(y.mem*100,0,' %')],['空き容量',f(y.disk_gb,0,' GB')],['Wi-Fi',f(y.wifi,0,' dBm')],['起動から',dur(y.uptime/60)]],h=it.map(([a,b])=>`<div><dt>${a}</dt><dd>${esc(b)}</dd></div>`).join('');if($('sys').h!==h)$('sys').innerHTML=$('sys').h=h;
+  const g=y.log.slice().reverse().map(x=>`<li>${esc(x)}</li>`).join('')||'<li>記録がありません</li>';if($('log').h!==g)$('log').innerHTML=$('log').h=g;
+  if(y.cpu_c>=80)al.push([0,`制御コンピュータが ${f(y.cpu_c,0)} ℃ です`]);if(y.disk_gb<1)al.push([0,'記録用の空き容量が 1 GB を切っています'])}
+ const a=al.sort((p,q)=>q[0]-p[0]).map(([c,t])=>`<div class="${c?'crit':''}">${c?'⚠ 危険':'注意'}: ${esc(t)}</div>`).join('');if($('alerts').h!==a)$('alerts').innerHTML=$('alerts').h=a}
+let sec=0;const es=new EventSource('/events');es.onmessage=e=>{const d=JSON.parse(e.data);if(!d.b)return;if(cur&&d.now<cur.now)H=[];cur=d;at=performance.now();const n=Math.floor(d.now);if(n!==sec){sec=n;H.push([n,d.live?d.s.volt:null,d.live?d.b.w:null,null]);if(H.length>900)H.shift();draw()}};
+setInterval(show,200);
+const post=async(u)=>{let t;try{const r=await fetch(u,{method:'POST',headers:{'X-Dashboard':'1'}});t=await r.text()}catch{t='送れませんでした。接続を確認してください'}$('msg').textContent=t};
+let arm=0;$('ff').onsubmit=e=>{e.preventDefault();const b=$('ff').querySelector('button');if(Date.now()-arm>4000){arm=Date.now();b.textContent='もう一度押すと 0 に戻します';setTimeout(()=>{if(Date.now()-arm>3900)b.textContent='満充電の電池に替えた'},4000);return}arm=0;b.textContent='満充電の電池に替えた';post('/battery/full')};
+$('cf').onsubmit=e=>{e.preventDefault();const a=parseFloat($('amps').value.replace(',','.'));if(!(a>0)){$('msg').textContent='電流を数字で入れてください（例: 0.45）';return}post('/battery/calibrate?a='+a)};
+$('yaw').onclick=()=>{if(cur?.s?.rpy)yaw0=cur.s.rpy[2]};
+
+// ── 3D（読めなくても上の値は出る）
+try{const T=await import('three'),{OrbitControls}=await import('/orbit.js'),box=$('view');
+const sc=new T.Scene(),cam=new T.PerspectiveCamera(38,1,.01,20);cam.up.set(0,0,1);cam.position.set(.72,.66,.34);
+const R=new T.WebGLRenderer({antialias:true,alpha:true});R.setPixelRatio(Math.min(devicePixelRatio,2));box.prepend(R.domElement);const oc=new OrbitControls(cam,R.domElement);oc.target.set(0,0,-.07);oc.enableZoom=false;
+sc.add(new T.HemisphereLight(0xffffff,0x667788,2.4));const dl=new T.DirectionalLight(0xffffff,2);dl.position.set(1,1,2);sc.add(dl);
+const g=new T.GridHelper(2,20,0x8a9199,0x8a9199);g.material.transparent=true;g.material.opacity=.3;g.rotation.x=Math.PI/2;sc.add(g);
+const yawG=new T.Group(),root=new T.Group();sc.add(yawG);yawG.add(root);
+const nose=new T.Mesh(new T.SphereGeometry(.012),new T.MeshStandardMaterial({color:0xdc3c3d}));nose.position.set(.2,0,0);root.add(nose);
+new ResizeObserver(()=>{const w=box.clientWidth,h=box.clientHeight;R.setSize(w,h);cam.aspect=w/h;cam.fov=w/h<1.5?46:38;cam.updateProjectionMatrix()}).observe(box);
+const n3=s=>(s||'0 0 0').trim().split(/\s+/).map(Number),pose=(o,e)=>{if(!e)return;o.position.set(...n3(e.getAttribute('xyz')));const [r,p,y]=n3(e.getAttribute('rpy'));o.rotation.set(r,p,y,'ZYX')};
+const cache={},stl=u=>cache[u]??=fetch(u).then(r=>{if(!r.ok)throw Error(u);return r.arrayBuffer()}).then(b=>{const d=new DataView(b),n=d.getUint32(80,true),a=new Float32Array(n*9);for(let i=0;i<n;i++)for(let k=0;k<9;k++)a[i*9+k]=d.getFloat32(84+i*50+12+k*4,true);const G=new T.BufferGeometry();G.setAttribute('position',new T.BufferAttribute(a,3));G.computeVertexNormals();return G});
+const kid=(e,n)=>[...e.children].filter(c=>c.tagName===n),J={},links={},feet=[];
+const x=await fetch('/robot.urdf').then(r=>{if(!r.ok)throw Error('モデルがありません');return r.text()}),r=new DOMParser().parseFromString(x,'application/xml').documentElement,jobs=[];
+for(const l of kid(r,'link')){const nm=l.getAttribute('name'),o=links[nm]=new T.Group();if(/foot/.test(nm))feet.push(o);for(const v of kid(l,'visual')){const q=kid(v,'geometry')[0].children[0],or=kid(v,'origin')[0],col=/calf|foot/.test(nm)?0xf08a3c:/thigh/.test(nm)?0x4a90d9:/hip/.test(nm)?0x7f8a96:0xb9c0c7,mat=new T.MeshStandardMaterial({color:col,roughness:.6,metalness:.1}),add=G=>{const m=new T.Mesh(G,mat);pose(m,or);o.add(m)};
+ if(q.tagName==='mesh')jobs.push(stl('/meshes/'+q.getAttribute('filename').split('/').pop()).then(add));else if(q.tagName==='sphere')add(new T.SphereGeometry(+q.getAttribute('radius'),20,14));else if(q.tagName==='box')add(new T.BoxGeometry(...n3(q.getAttribute('size'))))}}
+for(const j of kid(r,'joint')){const F=new T.Group(),m=new T.Group();pose(F,kid(j,'origin')[0]);F.add(m);m.add(links[kid(j,'child')[0].getAttribute('link')]);links[kid(j,'parent')[0].getAttribute('link')].add(F);if(j.getAttribute('type')==='revolute')J[j.getAttribute('name')]={m,ax:new T.Vector3(...n3(kid(j,'axis')[0].getAttribute('xyz')))}}
+root.add(links.trunk);await Promise.all(jobs);window.modelReady=true;const q3=new T.Vector3(),bb=new T.Box3();let fl=-.25,nb=0;
+const tick=()=>{requestAnimationFrame(tick);const s=cur?.s;if(s){if(s.rpy){root.rotation.set(s.rpy[0],s.rpy[1],s.rpy[2],'ZYX');yawG.rotation.z=-yaw0}L.forEach((l,i)=>K.forEach((k,n)=>{const j=J[`${l}_${k}_joint`];if(j)j.m.quaternion.setFromAxisAngle(j.ax,s.q[i][n])}));
+ // 床は、いちばん低い所に合わせる
+ if(nb++%15===0){bb.setFromObject(links.trunk);fl=bb.min.z}g.position.z+=(fl-g.position.z)*.2}oc.update();R.render(sc,cam)};tick()}catch(e){$('att').textContent='立体表示を出せません（'+e.message+'）'}
+</script></body></html>

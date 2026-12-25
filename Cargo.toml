@@ -23,10 +23,16 @@ edition = "2021"
 license = "Apache-2.0"
 authors = ["Takara Kasai <takara.kasai@gmail.com>"]
 publish = false
+default-run = "namiashi-run"
 
 [[bin]]
 name = "namiashi-run"
 path = "src/main.rs"
+
+# 状態を一覧で見る Web 画面（`policy --telemetry` の値を読むだけ。機体には触れない）。
+[[bin]]
+name = "namiashi-dashboard"
+path = "dashboard/main.rs"
 
 [dependencies]
 # **misa-runner は git 依存。** `git clone && cargo build` だけで立ち上がる
