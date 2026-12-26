@@ -212,6 +212,11 @@ impl NrlPolicy {
     }
 }
 
+/// 左右の鏡像（namiashi_rl の symmetry.py と同じ規則）。Isaac 型順は股 4・腿 4・膝 4、それぞれ FL FR RL RR。
+fn mirror_joints(q: &[f64; 12]) -> [f64; 12] {
+    std::array::from_fn(|i| if i < 4 { -q[i ^ 1] } else { q[i ^ 1] })
+}
+
 /// 観測の組み立て + 推論 + デコード。50 Hz で [`Self::tick`] を呼ぶ。
 pub(crate) struct NrlController {
     pub(crate) c: NrlContract,
@@ -226,6 +231,8 @@ pub(crate) struct NrlController {
     last_action: [f64; N_ACT],
     held: [f64; 12],
     t: f64,
+    /// 方策を左右入れ替えて回す（癖が方策のものか機体のものかを切り分ける試験用）。
+    pub(crate) mirror: bool,
 }
 
 impl NrlController {
@@ -235,7 +242,7 @@ impl NrlController {
         let policy = NrlPolicy::load(model, c.n_in)?;
         let held = c.default_isaac();
         let h = c.height_cmd.as_ref().map_or(0.0, |h| h.stand);
-        Ok(Self { c, policy, cmd: [0.0; 3], phi: 0.0, h, h_target: h, hist: Vec::new(), last_action: [0.0; N_ACT], held, t: 0.0 })
+        Ok(Self { c, policy, cmd: [0.0; 3], phi: 0.0, h, h_target: h, hist: Vec::new(), last_action: [0.0; N_ACT], held, t: 0.0, mirror: false })
     }
 
     /// 高さの指令の目標 [m]（学習の範囲にクランプ）。高さ指令なしの方策では Err。
@@ -282,11 +289,27 @@ impl NrlController {
     }
 
     pub(crate) fn ramped_cmd(&self) -> [f64; 3] {
-        self.cmd
+        if self.mirror { [self.cmd[0], -self.cmd[1], -self.cmd[2]] } else { self.cmd }
     }
 
     /// 1 tick。`cmd_target` は学習の範囲にクランプしてからランプする。返り値は q_des（Isaac 型順）。
+    /// `mirror` なら、鏡に映した世界で方策を回して、出てきた目標角を元へ戻す。
     pub(crate) fn tick(&mut self, inp: &NamiashiObsInput, cmd_target: [f64; 3]) -> Result<[f64; 12], String> {
+        if !self.mirror {
+            return self.tick_plain(inp, cmd_target);
+        }
+        let m = NamiashiObsInput {
+            gyro_rad_s: [-inp.gyro_rad_s[0], inp.gyro_rad_s[1], -inp.gyro_rad_s[2]],
+            gravity_b: [inp.gravity_b[0], -inp.gravity_b[1], inp.gravity_b[2]],
+            joint_q_isaac: mirror_joints(&inp.joint_q_isaac),
+            joint_dq_isaac: mirror_joints(&inp.joint_dq_isaac),
+        };
+        let q = mirror_joints(&self.tick_plain(&m, [cmd_target[0], -cmd_target[1], -cmd_target[2]])?);
+        self.held = q;
+        Ok(q)
+    }
+
+    fn tick_plain(&mut self, inp: &NamiashiObsInput, cmd_target: [f64; 3]) -> Result<[f64; 12], String> {
         let target = self.c.clamp_cmd(cmd_target);
         for k in 0..3 {
             let lim = self.c.cmd_ramp[k] * self.c.dt;
@@ -424,6 +447,30 @@ mod tests {
             }
         }
         assert!(worst < 1e-4, "最大のずれ {worst:e} rad");
+    }
+
+    /// 鏡に映した記録を `mirror` で回すと、鏡に映した q_des が出る（並び・符号の一致）。
+    #[test]
+    fn mirror_reproduces_the_mirrored_golden() {
+        let mut ctl = NrlController::load(&format!("{DIR}/t45_model_1499.onnx")).expect("load");
+        ctl.mirror = true;
+        let g: Golden = serde_json::from_str(&std::fs::read_to_string(format!("{DIR}/t45_golden.json")).unwrap()).unwrap();
+        for (n, t) in g.ticks.iter().enumerate() {
+            ctl.set_height_target(t.h_target.unwrap()).unwrap();
+            let inp = NamiashiObsInput {
+                gyro_rad_s: [-t.gyro[0], t.gyro[1], -t.gyro[2]],
+                gravity_b: [t.gravity[0], -t.gravity[1], t.gravity[2]],
+                joint_q_isaac: mirror_joints(&t.q_isaac),
+                joint_dq_isaac: mirror_joints(&t.dq_isaac),
+            };
+            let c = t.cmd_target;
+            let q = ctl.tick(&inp, [c[0], -c[1], -c[2]]).unwrap();
+            let want = mirror_joints(&t.q_des_isaac);
+            for k in 0..12 {
+                assert!((q[k] - want[k]).abs() < 1e-4, "tick {n} 関節 {k}: {} vs {}", q[k], want[k]);
+            }
+            assert_eq!(ctl.hold(), q);
+        }
     }
 
     #[test]

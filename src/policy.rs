@@ -113,6 +113,8 @@ pub(crate) struct Args {
     pub height: Option<f64>,
     /// プロポの高さのスティックをいっぱいに下げたときの高さ [m]。省略で高さは固定。
     pub height_min: Option<f64>,
+    /// 方策を左右入れ替えて回す（`--mirror`、`nrl` だけ）。歩き方の癖が方策のものか機体のものかを切り分ける試験用。
+    pub mirror: bool,
     /// 目標角の一次の均し（1 = なし）。毎 tick `出力 += smooth·(方策の目標 − 出力)`。
     /// 指令 0 で残る 1 tick ごとの震え（約 24 Hz）を抑えるため。前回の行動として方策に返すのは均す前の値。
     pub smooth: f64,
@@ -144,6 +146,7 @@ fn usage() -> String {
      \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--telemetry /dev/shm/F] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
      \x20  [--sbus] [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
      \x20  nrl の高さ指令つきだけ: [--height 0.245] [--height-min 0.16]（プロポの CH3・パッドの h 軸を下げるとここまで低くなる）\n\
+     \x20  nrl だけ: [--mirror]（方策を左右入れ替えて回す。癖が方策のものか機体のものかの切り分け用）\n\
      \x20  目標角を均す: [--smooth 0.2..1]（1 = なし）\n\
      \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4]"
         .into()
@@ -184,6 +187,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         heading_hold_turn: false,
         height: None,
         height_min: None,
+        mirror: false,
         smooth: 1.0,
     };
     let mut it = args.iter();
@@ -257,6 +261,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                 }
             }
             "--height-min" => out.height_min = Some(num(&mut it, "--height-min")?),
+            "--mirror" => out.mirror = true,
             "--height" => out.height = Some(num(&mut it, "--height")?),
             "-h" | "--help" => return Err(usage()),
             other => return Err(format!("知らないオプション: {other}\n{}", usage())),
@@ -276,6 +281,9 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
     }
     if out.height_min.is_some() && (out.sim || !(out.sbus || out.gamepad)) {
         return Err("--height-min は実機の --sbus（CH3）か --gamepad（h 軸）で使います".into());
+    }
+    if out.mirror && out.contract != Contract::Nrl {
+        return Err("--mirror は --contract nrl だけです".into());
     }
     if (out.height.is_some() || out.height_min.is_some()) && out.contract != Contract::Nrl {
         return Err("--height は --contract nrl（高さ指令つきの方策）だけです".into());
@@ -651,6 +659,7 @@ pub(crate) fn load_controller(a: &Args) -> Result<Controller, String> {
     use misa_policy_runner::namiashi::RefGaitCfg;
     if a.contract == Contract::Nrl {
         let mut ctl = crate::nrl::NrlController::load(&a.model)?;
+        ctl.mirror = a.mirror;
         let h = match a.height {
             Some(h) => Some(ctl.set_height_target(h)?),
             None => ctl.height(),
@@ -668,6 +677,9 @@ pub(crate) fn load_controller(a: &Args) -> Result<Controller, String> {
             c.cmd_range.vx[0], c.cmd_range.vx[1], c.cmd_range.vy[1], c.cmd_range.wz[1].min(a.wz_max),
             h.map_or(String::new(), |h| format!("、胴体の高さの目標 {h:.3} m"))
         );
+        if a.mirror {
+            eprintln!("policy: 方策を左右入れ替えて回します（--mirror、切り分けの試験用）");
+        }
         return Ok(Controller::Nrl(ctl));
     }
     let policy = OnnxPolicy::load(&a.model, misa_policy_runner::namiashi::N_OBS)?;
