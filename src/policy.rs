@@ -92,6 +92,8 @@ pub(crate) struct Args {
     pub kv: f64,
     pub friction: Option<f64>,
     pub delay_substeps: usize,
+    /// 関節の原点のずれ [rad]（Isaac 型順。測定角 = 本当の角 + これ）。
+    pub joint_bias: [f64; 12],
     /// 毎 tick の指令・実測を CSV に落とす（実機のステップ応答・現物合わせ用）。
     pub record: Option<String>,
     /// 状態の書き出し先（`namiashi-dashboard` が読む）。
@@ -148,7 +150,7 @@ fn usage() -> String {
      \x20  nrl の高さ指令つきだけ: [--height 0.245] [--height-min 0.16]（プロポの CH3・パッドの h 軸を下げるとここまで低くなる）\n\
      \x20  nrl だけ: [--mirror]（方策を左右入れ替えて回す。癖が方策のものか機体のものかの切り分け用）\n\
      \x20  目標角を均す: [--smooth 0.2..1]（1 = なし）\n\
-     \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4]"
+     \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4] [--joint-bias RR_calf=3,...]（原点のずれ °。測定角 = 本当の角 + これ）"
         .into()
 }
 
@@ -179,6 +181,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         kv: 0.5,
         friction: None,
         delay_substeps: 0,
+        joint_bias: [0.0; 12],
         record: None,
         telemetry: None,
         require_prepared: false,
@@ -242,6 +245,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
             "--kv" => out.kv = num(&mut it, "--kv")?,
             "--friction" => out.friction = Some(num(&mut it, "--friction")?),
             "--delay" => out.delay_substeps = num(&mut it, "--delay")? as usize,
+            "--joint-bias" => out.joint_bias = parse_joint_bias(val(&mut it, "--joint-bias")?)?,
             "--require-prepared" => out.require_prepared = true,
             "--telemetry" => out.telemetry = Some(val(&mut it, "--telemetry")?.to_string()),
             "--record" => out.record = Some(val(&mut it, "--record")?.to_string()),
@@ -272,6 +276,9 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
     }
     if (out.gamepad || out.sbus) && (out.keyboard || out.cmd0 != [0.0; 3]) {
         return Err("--gamepad / --sbus は --keys・--vx / --vy / --wz と一緒に使えません".into());
+    }
+    if !out.sim && out.joint_bias != [0.0; 12] {
+        return Err("--joint-bias は --sim だけです".into());
     }
     if out.sbus && out.sim {
         return Err("--sbus は実機だけです（受信機は機体の CH348 基板の先にある）。--sim では --gamepad か --keys を使ってください".into());
@@ -529,6 +536,20 @@ pub(crate) fn obs_input(obs: &Observation) -> Result<(NamiashiObsInput, f64), St
 }
 
 /// q_des（Isaac 型順）を脚 12 軸の位置指令に書く。他の軸は触らない。
+/// `RR_calf=3,RL_thigh=-2`（°）を Isaac 型順の rad にする。
+fn parse_joint_bias(s: &str) -> Result<[f64; 12], String> {
+    let mut b = [0.0; 12];
+    for w in s.split(',') {
+        let bad = || format!("--joint-bias: {w}（例: RR_calf=3）");
+        let (name, deg) = w.split_once('=').ok_or_else(bad)?;
+        let (leg, part) = name.split_once('_').ok_or_else(bad)?;
+        let l = ["FL", "FR", "RL", "RR"].iter().position(|x| *x == leg).ok_or_else(bad)?;
+        let p = ["hip", "thigh", "calf"].iter().position(|x| *x == part).ok_or_else(bad)?;
+        b[p * 4 + l] = deg.parse::<f64>().map_err(|_| bad())?.to_radians();
+    }
+    Ok(b)
+}
+
 pub(crate) fn write_leg_targets(cmd: &mut Command, q_isaac: &[f64; 12], kp: f64, kd: f64, max_speed: f64) {
     for i in 0..12 {
         if let Some(a) = cmd.get_mut(AxisId::new(i as u16)) {
