@@ -1,7 +1,9 @@
 # LW1 脚（膝 18T/33T ギア + 平行リンク）用。robots/namiashi.toml からの差分は calf 4 軸と
 # zero_multiturn_on_boot だけ。値の出どころ: namiashi_description doc/namiashi_lw1/README.md
 #   calf: 減速比 10 x 33/18 = 18.333、モータの向きは旧ベルト脚と逆、可動域 -155..-41 deg
-# **未確認**: calf の sign（実機で要確認）、12 軸の zero_pose_rad（旧機体の値のまま）。
+# hip の zero_pose_rad は 2026-12-28 に実測で直した: 標準姿勢（股 0°）で足先の幅が前 155 mm・後 170 mm（設計 218 mm）
+# → 股が前 7.6°・後 5.8° 内側。左右は同じだけずれているとみなした。直すと 4 脚とも約 26° で揃う。
+# **未確認**: thigh / calf の zero_pose_rad（旧機体の値のまま）。
 # 校正が済むまで run / policy に使わないこと。
 name = "namiashi"
 
@@ -150,7 +152,7 @@ uart = 0
 kind = "hip"
 id = 1
 sign = 1.0
-zero_pose_rad = 0.5795119456780721
+zero_pose_rad = 0.4470  # 2026-12-28 足幅の実測から（旧機体の値 0.5795）
 min_rad = -1.0471975511965976
 max_rad = 0.7853981633974483
 
@@ -181,7 +183,7 @@ uart = 2
 kind = "hip"
 id = 1
 sign = 1.0
-zero_pose_rad = -0.5953119456780721
+zero_pose_rad = -0.4628  # 2026-12-28 足幅の実測から（旧機体の値 -0.5953）
 min_rad = -0.7853981633974483
 max_rad = 1.0471975511965976
 
@@ -212,7 +214,7 @@ uart = 1
 kind = "hip"
 id = 1
 sign = -1.0
-zero_pose_rad = 0.5548619456780721
+zero_pose_rad = 0.4535  # 2026-12-28 足幅の実測から（旧機体の値 0.5548）
 min_rad = -1.0471975511965976
 max_rad = 0.7853981633974483
 
@@ -243,7 +245,7 @@ uart = 3
 kind = "hip"
 id = 1
 sign = -1.0
-zero_pose_rad = -0.5555119456780719
+zero_pose_rad = -0.4541  # 2026-12-28 足幅の実測から（旧機体の値 -0.5555）
 min_rad = -0.7853981633974483
 max_rad = 1.0471975511965976
 

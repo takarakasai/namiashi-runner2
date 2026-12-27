@@ -231,7 +231,10 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
             Some(sv) => sv.apply(obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0), cmd_user, CONTROL_DT),
             None => cmd_user,
         };
-        let (inp, tilt) = obs_input(&obs)?;
+        let (mut inp, tilt) = obs_input(&obs)?;
+        for (q, b) in inp.joint_q_isaac.iter_mut().zip(&a.joint_bias) {
+            *q += b;
+        }
         tilt_max = tilt_max.max(tilt);
         let base = plant.base_position().unwrap_or([0.0, 0.0, BASE_HEIGHT_M]);
         z_min = z_min.min(base[2]);
@@ -262,7 +265,8 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         }
         ring.push_back(if a.hold { DEFAULT_ISAAC } else { held });
         let delayed = ring.pop_front().unwrap_or(DEFAULT_ISAAC);
-        write_leg_targets(&mut cmd, &delayed, a.kp, a.kv, 0.0);
+        let target = core::array::from_fn(|i| delayed[i] - a.joint_bias[i]);
+        write_leg_targets(&mut cmd, &target, a.kp, a.kv, 0.0);
         hold_arm(&mut cmd);
         plant.exchange(&cmd, &mut obs)?;
         k += 1;
