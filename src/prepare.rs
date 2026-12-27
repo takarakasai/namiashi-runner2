@@ -282,7 +282,8 @@ mod tests {
     fn recovers_the_pose_across_a_power_cycle() {
         let ax = axes(&AppConfig::load("robots/namiashi_lw1.toml").unwrap()).unwrap();
         let after = [60.17, 104.53, 63.68, 324.60, 30.38, 10.71, 143.93, 99.01, 266.75, 103.13, 165.21, 263.72];
-        let before = [0.608, 1.207, -2.668, -0.603, 1.196, -2.687, 0.747, 1.054, -2.571, -0.564, 1.121, -2.688];
+        // 股は 2026-12-28 に直した原点での値（当時の読みから、直した分 0.1325 / 0.1014 rad だけ内側）。
+        let before = [0.4755, 1.207, -2.668, -0.4705, 1.196, -2.687, 0.6456, 1.054, -2.571, -0.4626, 1.121, -2.688];
         let off = offsets(&after, &load_zero(ZERO).unwrap(), &ax.gear, &ax.sign);
         for i in 0..12 {
             let q = ax.zero_pose[i] + off[i].to_radians();
