@@ -233,6 +233,8 @@ pub(crate) struct NrlController {
     t: f64,
     /// 方策を左右入れ替えて回す（癖が方策のものか機体のものかを切り分ける試験用）。
     pub(crate) mirror: bool,
+    /// 前後・横の指令の変化の速さを、学習の値より上げる [m/s²]（`--yield-push` で逃げるときだけ）。
+    pub(crate) lin_ramp: Option<f64>,
 }
 
 impl NrlController {
@@ -242,7 +244,7 @@ impl NrlController {
         let policy = NrlPolicy::load(model, c.n_in)?;
         let held = c.default_isaac();
         let h = c.height_cmd.as_ref().map_or(0.0, |h| h.stand);
-        Ok(Self { c, policy, cmd: [0.0; 3], phi: 0.0, h, h_target: h, hist: Vec::new(), last_action: [0.0; N_ACT], held, t: 0.0, mirror: false })
+        Ok(Self { c, policy, cmd: [0.0; 3], phi: 0.0, h, h_target: h, hist: Vec::new(), last_action: [0.0; N_ACT], held, t: 0.0, mirror: false, lin_ramp: None })
     }
 
     /// 高さの指令の目標 [m]（学習の範囲にクランプ）。高さ指令なしの方策では Err。
@@ -312,7 +314,8 @@ impl NrlController {
     fn tick_plain(&mut self, inp: &NamiashiObsInput, cmd_target: [f64; 3]) -> Result<[f64; 12], String> {
         let target = self.c.clamp_cmd(cmd_target);
         for k in 0..3 {
-            let lim = self.c.cmd_ramp[k] * self.c.dt;
+            let ramp = self.lin_ramp.filter(|_| k < 2).unwrap_or(self.c.cmd_ramp[k]);
+            let lim = ramp * self.c.dt;
             self.cmd[k] += (target[k] - self.cmd[k]).clamp(-lim, lim);
         }
         let mut f = vec![0.0f32; self.c.frame];

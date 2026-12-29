@@ -120,6 +120,12 @@ pub(crate) struct Args {
     /// 目標角の一次の均し（1 = なし）。毎 tick `出力 += smooth·(方策の目標 − 出力)`。
     /// 指令 0 で残る 1 tick ごとの震え（約 24 Hz）を抑えるため。前回の行動として方策に返すのは均す前の値。
     pub smooth: f64,
+    /// 立っているときに押されたら、押された向きへこの速さ [m/s] で歩いて逃げる（`nrl` だけ、src/yield_push.rs）。
+    pub yield_push: Option<f64>,
+    /// `--sim` だけ: 手で押し込む [向き °（0 = 前へ、90 = 左へ）, 速さ m/s, 距離 m, 始まり s]。
+    pub push_hand: Option<[f64; 4]>,
+    /// `--sim` だけ: この時間 [s] で指令を 0 にする（歩いて止まる試験）。
+    pub cmd_secs: Option<f64>,
 }
 
 /// `--smooth`。最初の値は立位から始める（切り替わりの段差も均す）。
@@ -149,8 +155,9 @@ fn usage() -> String {
      \x20  [--sbus] [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
      \x20  nrl の高さ指令つきだけ: [--height 0.245] [--height-min 0.16]（プロポの CH3・パッドの h 軸を下げるとここまで低くなる）\n\
      \x20  nrl だけ: [--mirror]（方策を左右入れ替えて回す。癖が方策のものか機体のものかの切り分け用）\n\
+     \x20  nrl だけ: [--yield-push 0.3]（立っているときに押されたら、その向きへ歩いて逃げる）\n\
      \x20  目標角を均す: [--smooth 0.2..1]（1 = なし）\n\
-     \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4] [--joint-bias RR_calf=3,...]（原点のずれ °。測定角 = 本当の角 + これ）"
+     \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4] [--joint-bias RR_calf=3,...]（原点のずれ °。測定角 = 本当の角 + これ） [--push-hand 90,0.2,0.3,3]（手で押し込む: 向き °, m/s, m, 始まり s） [--cmd-secs S]（S 秒で指令を 0 に）"
         .into()
 }
 
@@ -192,6 +199,9 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         height_min: None,
         mirror: false,
         smooth: 1.0,
+        yield_push: None,
+        push_hand: None,
+        cmd_secs: None,
     };
     let mut it = args.iter();
     fn val<'a>(it: &mut std::slice::Iter<'a, String>, key: &str) -> Result<&'a str, String> {
@@ -264,6 +274,19 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                     return Err(format!("--smooth は 0.2〜1（{}）", out.smooth));
                 }
             }
+            "--yield-push" => {
+                let v = num(&mut it, "--yield-push")?;
+                if !(0.1..=0.3).contains(&v) {
+                    return Err(format!("--yield-push は 0.1〜0.3 m/s（{v}）"));
+                }
+                out.yield_push = Some(v);
+            }
+            "--cmd-secs" => out.cmd_secs = Some(num(&mut it, "--cmd-secs")?),
+            "--push-hand" => {
+                let s = val(&mut it, "--push-hand")?;
+                let v: Vec<f64> = s.split(',').map_while(|x| x.parse().ok()).collect();
+                out.push_hand = Some(v.try_into().map_err(|_| format!("--push-hand は 向き°,速さ m/s,距離 m,始まり s（{s}）"))?);
+            }
             "--height-min" => out.height_min = Some(num(&mut it, "--height-min")?),
             "--mirror" => out.mirror = true,
             "--height" => out.height = Some(num(&mut it, "--height")?),
@@ -288,6 +311,12 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
     }
     if out.height_min.is_some() && (out.sim || !(out.sbus || out.gamepad)) {
         return Err("--height-min は実機の --sbus（CH3）か --gamepad（h 軸）で使います".into());
+    }
+    if out.yield_push.is_some() && out.contract != Contract::Nrl {
+        return Err("--yield-push は --contract nrl だけです".into());
+    }
+    if (out.push_hand.is_some() || out.cmd_secs.is_some()) && !out.sim {
+        return Err("--push-hand・--cmd-secs は --sim だけです".into());
     }
     if out.mirror && out.contract != Contract::Nrl {
         return Err("--mirror は --contract nrl だけです".into());
@@ -633,12 +662,43 @@ impl Controller {
         }
     }
 
+    /// ランプ後の前後・横の指令。
+    fn ramped_lin(&self) -> [f64; 2] {
+        match self {
+            Controller::Ref(_) => [0.0; 2],
+            Controller::Nrl(c) => [c.ramped_cmd()[0], c.ramped_cmd()[1]],
+        }
+    }
+
+    /// 押されて逃げている間だけ、前後・横の指令を速く変える。
+    pub(crate) fn set_lin_ramp(&mut self, ramp: Option<f64>) {
+        if let Controller::Nrl(c) = self {
+            c.lin_ramp = ramp;
+        }
+    }
+
     pub(crate) fn tick(&mut self, inp: &NamiashiObsInput, cmd: [f64; 3]) -> Result<[f64; 12], String> {
         match self {
             Controller::Ref(c) => c.tick(inp, cmd),
             Controller::Nrl(c) => c.tick(inp, cmd),
         }
     }
+}
+
+/// `--yield-push`: 指令と高さが止まっているかを見て、逃げる指令があれば返す。
+pub(crate) fn yield_cmd(
+    y: &mut crate::yield_push::Yielder,
+    ctl: &mut Controller,
+    inp: &NamiashiObsInput,
+    driving: bool,
+    last_h: &mut Option<f64>,
+) -> Option<[f64; 3]> {
+    let h = ctl.height();
+    let settled = h == *last_h && ctl.ramped_lin() == [0.0; 2];
+    *last_h = h;
+    let c = y.step(&inp.joint_q_isaac, inp.gravity_b, driving, settled, CONTROL_DT);
+    ctl.set_lin_ramp(y.fast().then_some(crate::yield_push::RAMP_M_S2));
+    c.map(|v| [v[0], v[1], 0.0])
 }
 
 /// 高さのスティックで目標の高さが動く速さ [m/s]。
@@ -1007,6 +1067,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     };
     let mut low_v = a.low_voltage.map(crate::soft_stop::LowVoltage::new);
     let mut still: u32 = 0;
+    let mut yielder = a.yield_push.filter(|_| !a.hold).map(crate::yield_push::Yielder::new);
+    let mut yield_h = ctl.height();
+    if let Some(v) = a.yield_push {
+        eprintln!("policy: 立っているときに押されたら {v:.2} m/s で逃げます\r");
+    }
     let mut vy_now = 0.0;
     // 端末でなければ（サービスのログ）10 秒に 1 行にする。
     let (status_every, status_end) = if std::io::stderr().is_terminal() { (0.5, "   ") } else { (10.0, "\n") };
@@ -1048,10 +1113,16 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             cmd_user[1] = vy_now;
         }
         still = if cmd_user == [0.0; 3] { still.saturating_add(1) } else { 0 };
-        let cmd_now = match servo.as_mut() {
+        let mut cmd_now = match servo.as_mut() {
             Some(sv) => sv.apply(obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0), cmd_user, CONTROL_DT),
             None => cmd_user,
         };
+        if let (Some(y), Ok((inp, _))) = (yielder.as_mut(), obs_input(&obs)) {
+            if let Some(c) = yield_cmd(y, &mut ctl, &inp, ending || cmd_user != [0.0; 3], &mut yield_h) {
+                cmd_now = c;
+                still = 0;
+            }
+        }
         let (source, link) = op.as_ref().map_or(("", None), Operator::source);
         plant.tele.drive(crate::telemetry::Drive { cmd: cmd_now, height: ctl.height(), source, link });
         let mut invalid = obs.any_unread();

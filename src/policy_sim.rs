@@ -210,6 +210,9 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         sv
     });
     let mut vy_now = 0.0;
+    let mut yielder = a.yield_push.filter(|_| !a.hold).map(crate::yield_push::Yielder::new);
+    let mut yield_h = ctl.height();
+    let mut hand: Option<([f64; 2], f64, f64)> = None; // 向き（世界）、始めの胴の位置と、1 tick 前の位置（向きの成分）
     eprintln!("policy-sim: RUNNING\r");
     while !quit.load(Ordering::Relaxed) {
         let t = k as f64 * CONTROL_DT;
@@ -223,17 +226,25 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
             Some(crate::operator::Action::Relax) => break, // --sbus は --sim で弾くので来ない
             None => *cmd_shared.lock().unwrap(),
         };
+        if a.cmd_secs.is_some_and(|s| t >= s) {
+            cmd_user = [0.0; 3];
+        }
         if let Some(rate) = a.vy_rate {
             vy_now = crate::policy::slew(vy_now, cmd_user[1], rate, CONTROL_DT);
             cmd_user[1] = vy_now;
         }
-        let cmd_now = match servo.as_mut() {
+        let mut cmd_now = match servo.as_mut() {
             Some(sv) => sv.apply(obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0), cmd_user, CONTROL_DT),
             None => cmd_user,
         };
         let (mut inp, tilt) = obs_input(&obs)?;
         for (q, b) in inp.joint_q_isaac.iter_mut().zip(&a.joint_bias) {
             *q += b;
+        }
+        if let Some(y) = yielder.as_mut() {
+            if let Some(c) = crate::policy::yield_cmd(y, &mut ctl, &inp, cmd_user != [0.0; 3], &mut yield_h) {
+                cmd_now = c;
+            }
         }
         tilt_max = tilt_max.max(tilt);
         let base = plant.base_position().unwrap_or([0.0, 0.0, BASE_HEIGHT_M]);
@@ -268,6 +279,19 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         let target = core::array::from_fn(|i| delayed[i] - a.joint_bias[i]);
         write_leg_targets(&mut cmd, &target, a.kp, a.kv, 0.0);
         hold_arm(&mut cmd);
+        if let Some([deg, v, _, t0]) = a.push_hand.filter(|p| t >= p[3] && (t - p[3]) * p[1] < p[2]) {
+            // 一定の速さで動く手（ばね 400 N/m・減衰 15 N·s/m、押すだけ、最大 40 N）。逃げれば力は抜ける
+            let (u, x0, xp) = *hand.get_or_insert_with(|| {
+                let th = obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0) + deg.to_radians();
+                let u = [th.cos(), th.sin()];
+                let x = base[0] * u[0] + base[1] * u[1];
+                (u, x, x)
+            });
+            let x = base[0] * u[0] + base[1] * u[1];
+            hand = Some((u, x0, x));
+            let f = (400.0 * (v * (t - t0) - (x - x0)) + 15.0 * (v - (x - xp) / CONTROL_DT)).clamp(0.0, 40.0);
+            plant.push("trunk", [f * u[0], f * u[1], 0.0], CONTROL_DT);
+        }
         plant.exchange(&cmd, &mut obs)?;
         k += 1;
         if let Some(imu) = obs.imu {
@@ -334,6 +358,9 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     );
     if let Some(sv) = &servo {
         eprintln!("policy-sim: 方位保持 KP {} KI {} — 平均 |補正| {:.3} rad/s", sv.kp, sv.ki, sv.mean_abs_corr());
+    }
+    if let Some(y) = &yielder {
+        eprintln!("policy-sim: 押されて逃げた回数 {}", y.count);
     }
     if let Some(f) = fell {
         eprintln!("policy-sim: 転倒 {f}");
