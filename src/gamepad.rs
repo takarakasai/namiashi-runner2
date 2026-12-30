@@ -36,9 +36,9 @@ const MAP_SWITCH: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,h=-ABS_RY,enable=BTN_TL
 /// Xbox 系の並び（xpad ドライバ・hid-nintendo など）。enable = L1、quit = START / ＋。
 const MAP_XBOX: &str = "vx=-ABS_Y,vy=-ABS_X,wz=-ABS_RX,h=-ABS_RY,enable=BTN_TL,quit=BTN_START,stand=BTN_NORTH,relax=BTN_EAST";
 
-/// DualSense を hid-generic で見たときの並び（hid-playstation 無し）。enable = L1、swap = L2、quit = OPTIONS、
+/// DualSense を hid-generic で見たときの並び（hid-playstation 無し）。enable = L1、swap = L2、pose = R1、quit = OPTIONS、
 /// stand = △、relax = ○（ボタンは □ × ○ △ L1 R1 L2 R2 … の順に BTN_SOUTH から並ぶ）。
-const MAP_DUALSENSE: &str = "vx=-ABS_Y,vy=-ABS_Z,wz=-ABS_X,h=-ABS_RZ,enable=BTN_WEST,swap=BTN_TL,quit=BTN_TR2,stand=BTN_NORTH,relax=BTN_C";
+const MAP_DUALSENSE: &str = "vx=-ABS_Y,vy=-ABS_Z,wz=-ABS_X,h=-ABS_RZ,enable=BTN_WEST,swap=BTN_TL,pose=BTN_Z,quit=BTN_TR2,stand=BTN_NORTH,relax=BTN_C";
 
 /// 軸とボタンの割り当て。軸は (コード, 向き)。
 #[derive(Clone, Debug, PartialEq)]
@@ -48,6 +48,8 @@ pub(crate) struct Map {
     enable: KeyCode,
     /// 許可ボタンの代わりに押すと、横と旋回のスティックを入れ替えて動く。
     swap: Option<KeyCode>,
+    /// 許可ボタンの代わりに押すと、前後と旋回のスティックで胴体を傾ける（速度は 0）。離すとその傾きのまま。
+    pose: Option<KeyCode>,
     quit: KeyCode,
     stand: KeyCode,
     relax: KeyCode,
@@ -71,6 +73,7 @@ impl Map {
             ],
             enable: KeyCode::BTN_TL,
             swap: None,
+            pose: None,
             quit: KeyCode::BTN_TR2,
             stand: KeyCode::BTN_NORTH,
             relax: KeyCode::BTN_EAST,
@@ -93,6 +96,10 @@ impl Map {
                     m.swap = Some(key(v.trim())?);
                     continue;
                 }
+                "pose" => {
+                    m.pose = Some(key(v.trim())?);
+                    continue;
+                }
                 "quit" => {
                     m.quit = key(v.trim())?;
                     continue;
@@ -105,7 +112,7 @@ impl Map {
                     m.relax = key(v.trim())?;
                     continue;
                 }
-                other => return Err(format!("--gamepad-map: 知らない項目 {other:?}（vx vy wz h enable swap quit stand relax）")),
+                other => return Err(format!("--gamepad-map: 知らない項目 {other:?}（vx vy wz h enable swap pose quit stand relax）")),
             };
             let v = v.trim();
             let (sign, name) = v.strip_prefix('-').map_or((1.0, v), |n| (-1.0, n));
@@ -114,13 +121,13 @@ impl Map {
         }
         let keys = m.keys();
         if (1..keys.len()).any(|i| keys[..i].contains(&keys[i])) {
-            return Err("--gamepad-map: enable / swap / quit / stand / relax に同じボタンがあります".into());
+            return Err("--gamepad-map: enable / swap / pose / quit / stand / relax に同じボタンがあります".into());
         }
         Ok(m)
     }
 
     fn keys(&self) -> Vec<KeyCode> {
-        [self.enable, self.quit, self.stand, self.relax].into_iter().chain(self.swap).collect()
+        [self.enable, self.quit, self.stand, self.relax].into_iter().chain(self.swap).chain(self.pose).collect()
     }
 
     /// 押されているボタンから、動いてよいかと、スティックの割り当て（入れ替えボタンが優先）。
@@ -168,6 +175,8 @@ fn normalize(value: i32, min: i32, max: i32) -> f64 {
 struct Frame {
     axes: [f64; 4],
     enable: bool,
+    /// 胴体を傾けるボタン（`enable` も立てる）。
+    pose: bool,
     quit: bool,
     stand: bool,
     /// relax が新しく押された。
@@ -184,6 +193,8 @@ pub(crate) struct PadOut {
     pub stand: bool,
     /// 高さのスティック（−1..1）。許可ボタンを離している間は `None`（= 今の高さのまま）。
     pub height: Option<f64>,
+    /// 胴体の傾き（ロール = 右が下がる、ピッチ = 前が下がる、−1..1）。傾けるボタンを離している間は `None`（= 今の傾きのまま）。
+    pub tilt: Option<[f64; 2]>,
 }
 
 /// 許可ボタンの状態機械。
@@ -201,7 +212,7 @@ impl Gate {
             self.armed |= f.axes == [0.0; 4];
             return [0.0; 3];
         }
-        if !self.armed {
+        if !self.armed || f.pose {
             return [0.0; 3];
         }
         let [x, y, w, _] = f.axes;
@@ -211,7 +222,7 @@ impl Gate {
     fn output(&mut self, f: &Frame, clamp: &CmdClamp) -> PadOut {
         let cmd = self.command(f, clamp);
         let on = f.enable && self.armed;
-        PadOut { cmd, enable: f.enable, stand: on && f.stand, height: on.then_some(f.axes[3]) }
+        PadOut { cmd, enable: f.enable, stand: on && f.stand, height: on.then_some(f.axes[3]), tilt: (on && f.pose).then_some([-f.axes[2], f.axes[0]]) }
     }
 }
 
@@ -483,10 +494,12 @@ impl Source for Pad {
             let a = abs[c.0 as usize];
             sign * normalize(a.value, a.minimum, a.maximum)
         });
-        let (axes, enable) = self.map.steer(axes, |k| keys.contains(k));
+        let pose = self.map.pose.is_some_and(|k| keys.contains(k));
+        let (axes, enable) = if pose { (axes, true) } else { self.map.steer(axes, |k| keys.contains(k)) };
         Ok(Frame {
             axes,
             enable,
+            pose,
             quit: quit || keys.contains(self.map.quit),
             stand: keys.contains(self.map.stand),
             relax,
@@ -670,8 +683,8 @@ pub(crate) fn monitor(args: &[String]) -> Result<(), String> {
         let f = pad.poll().map_err(|e| format!("切断: {e}"))?;
         if last != Some(f) {
             println!(
-                "    → vx {:+.2}  vy {:+.2}  wz {:+.2}  高さ {:+.2}  許可 {}  立つ {}  沈む {}  終了 {}",
-                f.axes[0], f.axes[1], f.axes[2], f.axes[3], f.enable, f.stand, f.relax, f.quit
+                "    → vx {:+.2}  vy {:+.2}  wz {:+.2}  高さ {:+.2}  許可 {}  傾ける {}  立つ {}  沈む {}  終了 {}",
+                f.axes[0], f.axes[1], f.axes[2], f.axes[3], f.enable, f.pose, f.stand, f.relax, f.quit
             );
             last = Some(f);
         }
@@ -702,12 +715,24 @@ mod tests {
     }
 
     #[test]
+    fn pose_button_tilts_without_driving() {
+        let (mut g, c) = (Gate::default(), clamp());
+        let f = |pose, x, w| Frame { axes: [x, 0.0, w, 0.0], enable: pose, pose, ..Default::default() };
+        assert_eq!(g.output(&f(true, 1.0, 0.0), &c).tilt, None, "接続直後は効かない");
+        g.output(&f(false, 0.0, 0.0), &c);
+        // 前へ倒す = 前が下がる、左（旋回 +）へ倒す = 左が下がる
+        let o = g.output(&f(true, 1.0, 0.5), &c);
+        assert_eq!((o.cmd, o.tilt), ([0.0; 3], Some([-0.5, 1.0])));
+        assert_eq!(g.output(&f(false, 1.0, 0.5), &c).tilt, None, "離したら今の傾きのまま");
+    }
+
+    #[test]
     fn dualsense_map_is_complete() {
         let m = Map::parse("dualsense").unwrap();
         use AbsoluteAxisCode as A;
         // 左スティック = 前後・旋回、右スティック = 横・高さ
         assert_eq!(m.axes, [(A::ABS_Y, -1.0), (A::ABS_Z, -1.0), (A::ABS_X, -1.0), (A::ABS_RZ, -1.0)]);
-        assert_eq!(m.keys(), [KeyCode::BTN_WEST, KeyCode::BTN_TR2, KeyCode::BTN_NORTH, KeyCode::BTN_C, KeyCode::BTN_TL]);
+        assert_eq!(m.keys(), [KeyCode::BTN_WEST, KeyCode::BTN_TR2, KeyCode::BTN_NORTH, KeyCode::BTN_C, KeyCode::BTN_TL, KeyCode::BTN_Z]);
     }
 
     #[test]

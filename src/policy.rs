@@ -124,6 +124,10 @@ pub(crate) struct Args {
     pub yield_push: Option<f64>,
     /// しゃがんだときの前かがみ [°]（`nrl` の高さ指令つきだけ、src/nrl.rs）。
     pub lean: Option<f64>,
+    /// パッドで胴体を傾ける幅 [°]（`nrl` だけ。src/nrl.rs の set_tilt_target）。
+    pub tilt_max: Option<f64>,
+    /// 始めから傾けておく胴体のロール・ピッチ [°]。
+    pub tilt: [f64; 2],
     /// `--sim` だけ: 手で押し込む [向き °（0 = 前へ、90 = 左へ）, 速さ m/s, 距離 m, 始まり s]。
     pub push_hand: Option<[f64; 4]>,
     /// `--sim` だけ: この時間 [s] で指令を 0 にする（歩いて止まる試験）。
@@ -157,6 +161,7 @@ fn usage() -> String {
      \x20  [--sbus] [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
      \x20  nrl の高さ指令つきだけ: [--height 0.245] [--height-min 0.16]（プロポの CH3・パッドの h 軸を下げるとここまで低くなる）\n\
      \x20  nrl だけ: [--mirror]（方策を左右入れ替えて回す。癖が方策のものか機体のものかの切り分け用）\n\
+     \x20  nrl だけ: [--tilt-max 15]（パッドの傾けるボタン + 左スティックで胴体のロール・ピッチ °）[--roll 0] [--pitch 0]（始めの傾き °、右・前が下がる向きが正）\n\
      \x20  nrl だけ: [--yield-push 0.3]（立っているときに押されたら、その向きへ歩いて逃げる）\n\
      \x20  nrl の高さ指令つきだけ: [--lean 8]（しゃがむと前へかがむ °。高さ 0.20 m から入り、0.16 m 以下で全部）\n\
      \x20  目標角を均す: [--smooth 0.2..1]（1 = なし）\n\
@@ -204,6 +209,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         smooth: 1.0,
         yield_push: None,
         lean: None,
+        tilt_max: None,
+        tilt: [0.0; 2],
         push_hand: None,
         cmd_secs: None,
     };
@@ -285,6 +292,17 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                 }
                 out.lean = Some(d);
             }
+            o @ ("--tilt-max" | "--roll" | "--pitch") => {
+                let (d, m) = (num(&mut it, o)?, crate::nrl::TILT_MAX_DEG);
+                if !(-m..=m).contains(&d) || (o == "--tilt-max" && d <= 0.0) {
+                    return Err(format!("{o} は {m}° まで（{d}）"));
+                }
+                match o {
+                    "--tilt-max" => out.tilt_max = Some(d),
+                    "--roll" => out.tilt[0] = d,
+                    _ => out.tilt[1] = d,
+                }
+            }
             "--yield-push" => {
                 let v = num(&mut it, "--yield-push")?;
                 if !(0.1..=0.3).contains(&v) {
@@ -325,6 +343,12 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
     }
     if out.lean.is_some() && out.contract != Contract::Nrl {
         return Err("--lean は --contract nrl だけです".into());
+    }
+    if (out.tilt_max.is_some() || out.tilt != [0.0; 2]) && out.contract != Contract::Nrl {
+        return Err("--tilt-max / --roll / --pitch は --contract nrl だけです".into());
+    }
+    if out.tilt_max.is_some() && !out.gamepad {
+        return Err("--tilt-max は --gamepad で使います".into());
     }
     if out.yield_push.is_some() && out.contract != Contract::Nrl {
         return Err("--yield-push は --contract nrl だけです".into());
@@ -375,7 +399,7 @@ impl Recorder {
                 head.push_str(&format!(",{pre}{i}"));
             }
         }
-        head.push_str(",vbus,fault,cmd_h\n");
+        head.push_str(",vbus,fault,cmd_h,cmd_roll,cmd_pitch\n");
         w.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
         Ok(Self { w, n: 0 })
     }
@@ -389,6 +413,7 @@ impl Recorder {
         rpy: [f64; 3],
         obs: &Observation,
         height: Option<f64>,
+        tilt: [f64; 2],
     ) {
         let mut line = format!("{t:.3},{:.4},{:.4},{:.4}", cmd[0], cmd[1], cmd[2]);
         for v in q_des.iter().chain(inp.joint_q_isaac.iter()).chain(inp.joint_dq_isaac.iter()) {
@@ -412,7 +437,7 @@ impl Recorder {
         if let Some(h) = height {
             line.push_str(&format!("{h:.4}"));
         }
-        line.push('\n');
+        line.push_str(&format!(",{:.4},{:.4}\n", tilt[0], tilt[1]));
         if self.w.write_all(line.as_bytes()).is_ok() {
             self.n += 1;
         }
@@ -664,11 +689,18 @@ impl Controller {
         }
     }
 
-    /// 今の前かがみ [rad]（`--lean`）。
-    fn lean(&self) -> f64 {
+    /// 今の胴体の傾きの指令（ロール、ピッチ）[rad]。`--lean` の分も入る。
+    pub(crate) fn tilt(&self) -> [f64; 2] {
         match self {
-            Controller::Ref(_) => 0.0,
-            Controller::Nrl(c) => c.lean(),
+            Controller::Ref(_) => [0.0; 2],
+            Controller::Nrl(c) => c.tilt(),
+        }
+    }
+
+    /// 傾きのスティック（−1..1）→ 目標。`None` なら今のまま。
+    pub(crate) fn steer_tilt(&mut self, stick: Option<[f64; 2]>, max_deg: Option<f64>) {
+        if let (Controller::Nrl(c), Some(s), Some(m)) = (self, stick, max_deg) {
+            c.set_tilt_target(s.map(|x| x * m.to_radians()));
         }
     }
 
@@ -679,7 +711,8 @@ impl Controller {
             Controller::Nrl(c) => {
                 let r = c.ramped_cmd();
                 let h = c.height().map_or(String::new(), |h| format!("h={h:.3} "));
-                let l = if c.lean_max > 0.0 { format!("lean={:.0}° ", c.lean().to_degrees()) } else { String::new() };
+                let t = c.tilt().map(f64::to_degrees);
+                let l = if t != [0.0; 2] { format!("tilt=({:+.0},{:+.0})° ", t[0], t[1]) } else { String::new() };
                 format!("ramp=({:+.2},{:+.2},{:+.2}) {h}{l}φ={:.2} ", r[0], r[1], r[2], c.phase())
             }
         }
@@ -714,10 +747,10 @@ pub(crate) fn yield_cmd(
     ctl: &mut Controller,
     inp: &NamiashiObsInput,
     driving: bool,
-    last_h: &mut Option<f64>,
+    last_h: &mut (Option<f64>, [f64; 2]),
 ) -> Option<[f64; 3]> {
-    // 高さか前かがみが変わっている間は、胴が足先に対して動くので見ない
-    let h = ctl.height().map(|h| h + ctl.lean());
+    // 高さか傾きが変わっている間は、胴が足先に対して動くので見ない
+    let h = (ctl.height(), ctl.tilt());
     let settled = h == *last_h && ctl.ramped_lin() == [0.0; 2];
     *last_h = h;
     let c = y.step(&inp.joint_q_isaac, inp.gravity_b, driving, settled, CONTROL_DT);
@@ -772,6 +805,7 @@ pub(crate) fn load_controller(a: &Args) -> Result<Controller, String> {
             ctl.lean_max = d.to_radians();
             eprintln!("policy: しゃがむと {d:.0}° 前へかがみます\r");
         }
+        ctl.set_tilt_target(a.tilt.map(f64::to_radians));
         let h = match a.height {
             Some(h) => Some(ctl.set_height_target(h)?),
             None => ctl.height(),
@@ -1099,7 +1133,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let mut low_v = a.low_voltage.map(crate::soft_stop::LowVoltage::new);
     let mut still: u32 = 0;
     let mut yielder = a.yield_push.filter(|_| !a.hold).map(crate::yield_push::Yielder::new);
-    let mut yield_h = ctl.height();
+    let mut yield_h = (ctl.height(), ctl.tilt());
     if let Some(v) = a.yield_push {
         eprintln!("policy: 立っているときに押されたら {v:.2} m/s で逃げます\r");
     }
@@ -1137,6 +1171,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         let stick = if ending { Some(0.0) } else { op.as_ref().and_then(Operator::height) };
         if let (Some(hs), Some(x), Controller::Nrl(c)) = (height.as_mut(), stick, &mut ctl) {
             c.set_height_target(hs.step(x, CONTROL_DT))?;
+        }
+        if ending {
+            ctl.steer_tilt(Some([0.0; 2]), Some(0.0));
+        } else {
+            ctl.steer_tilt(op.as_ref().and_then(Operator::tilt), a.tilt_max);
         }
         let mut cmd_user = if ending { [0.0; 3] } else { cmd_user };
         if let Some(rate) = a.vy_rate {
@@ -1186,7 +1225,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 if let Some(r) = rec.as_mut() {
                     let rpy = obs.imu.map(|i| i.rpy_rad).unwrap_or([0.0; 3]);
                     let q_des = if a.hold { default_isaac } else { held };
-                    r.row(run_start.elapsed().as_secs_f64(), cmd_now, &q_des, &inp, rpy, &obs, ctl.height());
+                    r.row(run_start.elapsed().as_secs_f64(), cmd_now, &q_des, &inp, rpy, &obs, ctl.height(), ctl.tilt());
                 }
             }
             Err(e) => {

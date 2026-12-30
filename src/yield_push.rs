@@ -48,6 +48,21 @@ pub(crate) fn foot(q: &[f64; 12], leg: usize) -> [f64; 3] {
     [front * HIP_X + x, left * HIP_Y + c * y - s * z, s * y + c * z]
 }
 
+/// [`foot`] の逆: 足先の位置から 1 本の脚の [股, 腿, 膝]（膝は後ろ曲げ）。届かないときは脚を伸ばしきる。
+pub(crate) fn leg_ik(p: [f64; 3], leg: usize) -> [f64; 3] {
+    let front = if leg < 2 { 1.0 } else { -1.0 };
+    let left = if leg % 2 == 0 { 1.0 } else { -1.0 };
+    let (x, y) = (p[0] - front * HIP_X, p[1] - left * HIP_Y);
+    let ty = left * THIGH_Y;
+    let z = -(y * y + p[2] * p[2] - ty * ty).max(1e-6).sqrt();
+    let hip = p[2].atan2(y) - z.atan2(ty);
+    let hip = hip.sin().atan2(hip.cos());
+    let k = ((x * x + z * z - THIGH * THIGH - CALF * CALF) / (2.0 * THIGH * CALF)).clamp(-1.0, 1.0);
+    let ca = -k.acos();
+    let th = (-x).atan2(-z) - (CALF * ca.sin()).atan2(THIGH + CALF * ca.cos());
+    [hip, th, ca]
+}
+
 /// 4 足の中心から見た胴の水平の位置 [m]（前, 左）。`g` は胴体の座標の重力の向き（単位ベクトル）。
 fn trunk_over_feet(q: &[f64; 12], g: [f64; 3]) -> [f64; 2] {
     let mut m = [0.0; 3];

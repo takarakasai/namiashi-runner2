@@ -213,7 +213,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     });
     let mut vy_now = 0.0;
     let mut yielder = a.yield_push.filter(|_| !a.hold).map(crate::yield_push::Yielder::new);
-    let mut yield_h = ctl.height();
+    let mut yield_h = (ctl.height(), ctl.tilt());
     let mut hand: Option<([f64; 2], f64, f64)> = None; // 向き（世界）、始めの胴の位置と、1 tick 前の位置（向きの成分）
     eprintln!("policy-sim: RUNNING\r");
     while !quit.load(Ordering::Relaxed) {
@@ -228,6 +228,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
             Some(crate::operator::Action::Relax) => break, // --sbus は --sim で弾くので来ない
             None => *cmd_shared.lock().unwrap(),
         };
+        ctl.steer_tilt(op.as_ref().and_then(|o| o.tilt()), a.tilt_max);
         if a.cmd_secs.is_some_and(|s| t >= s) {
             cmd_user = [0.0; 3];
         }
@@ -274,7 +275,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         if let Some(r) = rec.as_mut() {
             let rpy = obs.imu.map(|i| i.rpy_rad).unwrap_or([0.0; 3]);
             let q_des = if a.hold { DEFAULT_ISAAC } else { held };
-            r.row(t, cmd_now, &q_des, &inp, rpy, &obs, ctl.height());
+            r.row(t, cmd_now, &q_des, &inp, rpy, &obs, ctl.height(), ctl.tilt());
         }
         ring.push_back(if a.hold { DEFAULT_ISAAC } else { held });
         let delayed = ring.pop_front().unwrap_or(DEFAULT_ISAAC);

@@ -194,6 +194,8 @@ pub(crate) struct Operator {
     relax_done: u32,
     /// いまの高さのスティック（−1..1）。
     height: Option<f64>,
+    /// いまの傾きのスティック。
+    tilt: Option<[f64; 2]>,
     clamp: CmdClamp,
     quit: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -211,7 +213,7 @@ impl Operator {
         if sbus.is_some() {
             eprintln!("policy: S.BUS — CH5 脱力 = ブレーキで沈めて脱力・終了 / 初期姿勢 = 速度 0 / 歩行 = スティックで操縦\r");
         }
-        Self { arb: Arbiter::default(), sbus, pad: out, has_pad, pad_relax, relax_done: 0, height: None, clamp, quit, threads, last: None }
+        Self { arb: Arbiter::default(), sbus, pad: out, has_pad, pad_relax, relax_done: 0, height: None, tilt: None, clamp, quit, threads, last: None }
     }
 
     /// 立つ操作（CH5 の 脱力 → 初期姿勢、またはパッドの許可ボタン + stand）を待つ。終了操作なら false。
@@ -258,12 +260,18 @@ impl Operator {
         }
         let action = self.arb.decide(s.as_ref(), &pad, &self.clamp);
         self.height = if self.arb.pad_drives { pad.height } else { s.filter(|s| s.link).map(|s| s.height) };
+        self.tilt = pad.tilt.filter(|_| self.arb.pad_drives);
         action
     }
 
     /// 動かしている側の高さのスティック（−1..1）。どちらも効いていなければ `None`（= 今の高さのまま）。
     pub(crate) fn height(&self) -> Option<f64> {
         self.height
+    }
+
+    /// 胴体の傾き（ロール、ピッチ、−1..1）。パッドで動かしていて、傾けるボタンを押している間だけ。
+    pub(crate) fn tilt(&self) -> Option<[f64; 2]> {
+        self.tilt
     }
 
     /// いま効いている操縦（"propo" / "pad" / ""）と、プロポの電波の有無。
