@@ -136,10 +136,11 @@ cargo run --release -- policy --contract nrl --model MODEL.onnx --keys --vx-max 
   試験: `policy --sim ... --yield-push 0.3 --push-hand 90,0.2,0.3,3`（左へ 0.2 m/s で 0.3 m、3 s から）
 - しゃがんで前へかがむ: `--lean 8`（既定は切、10° まで、**実機では未確認**）。高さの指令が 0.20 m を切ると入り始め、0.16 m 以下で全部。
   立てば戻る。方策には水平に見せて、関節の目標のほうをずらす（方策の学習は要らない）。sim（T68、`--kp 32`）:
-  - 立ったまま: 8° の指令で、高さ 0.16 / 0.12 m の実際の前かがみは 10.7 / 13.4°（かがまないとき 0.16 m で 2.3°）。
-  - 歩くと傾きすぎることがある: 高さ 0.16 m・前進 0.3 m/s・遅れ 20 ms で平均 19°（かがまなくても 6.7°）。実機に合わせた別の sim では 4.4°。
-    どちらが実機に近いか分からないので、**実機は立ったまま 4° から始める**。歩くのはその後、0.15 m/s から。
-  - 後ろから手で押す（0.2 m/s × 20 cm）と、傾きの最大が 40〜42° → 49〜57° になり、実機なら 45° の中断にかかる。
+  - 立ったまま: 8° の指令で、高さ 0.16 / 0.12 m の実際の前かがみは 12.7 / 13.8°（4° の指令で 8.8°、かがまないとき 0.16 m で 4.8°）。
+  - 高さ 0.16 m・前進 0.3 m/s の平均: 遅れ 20 ms で 8.7°（かがまなければ 1.4°）。遅れ 40 ms では 20°（同 13°）と傾きすぎる。
+    記録から推定した実機の遅れは 17〜20 ms。実機に合わせた別の sim では 4.4°。
+    **実機は立ったまま 4° から始める**。歩くのはその後、0.15 m/s から。
+  - 後ろから手で押す（0.2 m/s × 20 cm）と、かがまなくても倒れることがある（傾きの最大 51〜63°）。実機なら 45° の中断にかかる。
 - 胴体の高さ: `--height-min 0.16`（`--sbus`、T27 以降の方策）で、CH3 を中立から下げるほど低くなる（中立以上は `--height`、既定 0.245 m）。
   0.1 m/s で動き、リンクが切れたら高さを保つ。CH8 が ON の間は元の高さに戻る。記録の `cmd_h` に残る。
 - **その場旋回は `--wz-max` を 0.34 より大きくしないと足が動かない**（歩調は |v| + 0.15·|wz| > 0.05 で動く）。T45 は 0.7 で実機 0.45〜0.51 rad/s。
@@ -158,6 +159,9 @@ cargo run --release -- policy --contract nrl --model MODEL.onnx --keys --vx-max 
 - 機体は description main 452cc27（3.362 kg、A010 つき）。A010 を外すと 21 g 軽い（評価では差は出なかった）。
 - 学習の評価（MuJoCo、遅れ 25 ms）: 平地の追従 90〜114 %（±0.75 m/s まで）、学習の範囲の階段・箱・斜面 39/40、
   競技リングのルート 10/10。
+- `policy --sim` の既定の機体は `sim/tests/fixtures/namiashi/namiashi_lw1.misa`（LW1 脚、3.362 kg）、トルクの上限は robots/*.toml の
+  `[wbc] torque_scale`（1.6667 = 瞬時 2.5 N·m）。2026-12-30 までは旧脚の質量と連続定格（1.5 N·m）で、しゃがんで歩くと実際より傾き、
+  速い前進の上限も低く出ていた。下の表はその頃の値。旧脚の質量は `--misa sim/tests/fixtures/namiashi/namiashi_meas.misa`。
 - `policy --sim`（このバイナリ + MuJoCo 3.8.0、物理 5 ms、位置 PD kp25/kv0.5、旧実測モデル 3.295 kg）で T18 1499 を
   15 s ずつ回した結果（2026-12-10）。体座標の平均速度（ランプ込み）、転倒なし、傾き最大 1〜11°:
 
@@ -172,11 +176,11 @@ cargo run --release -- policy --contract nrl --model MODEL.onnx --keys --vx-max 
 
   前進 0.4 の頑健さ: 遅れ 40 ms（`--delay 8`）+0.406、ゲイン ×0.6（`--kp 15 --kv 0.3`）+0.395、×1.6（`--kp 40 --kv 0.8`）
   +0.418、足の摩擦 0.4 +0.374、どれも転倒なし。
-  モデルは models/namiashi のサブモジュールが取れないので `--misa sim/tests/fixtures/namiashi/namiashi_meas.misa`:
+  回し方:
   ```sh
   export MUJOCO_DYNAMIC_LINK_DIR=$HOME/.mujoco/mujoco-3.8.0/lib LD_LIBRARY_PATH=$HOME/.mujoco/mujoco-3.8.0/lib
   cargo run --release --features sim -- policy --sim --contract nrl --model MODEL.onnx \
-      --misa sim/tests/fixtures/namiashi/namiashi_meas.misa --vx 0.4 --duration 15 --delay 4
+      --vx 0.4 --duration 15 --delay 4
   ```
 
 ### ゲームパッドで操縦する（`--gamepad`、DualSense）

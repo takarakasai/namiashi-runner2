@@ -6,7 +6,7 @@
 //!
 //! Python の `sim2sim_namiashi_ref_mujoco.py` と同じ構造（物理 5 ms × 4 =
 //! 50 Hz 推論、ZOH、位置 PD kp25/kd0.5）だが、物理は articara の MJCF 出力
-//! （namiashi_meas.misa、実測質量）で、あちらの model.xml とは別実装。
+//! （namiashi_lw1.misa、LW1 脚の質量。旧脚は `--misa …/namiashi_meas.misa`）で、あちらの model.xml とは別実装。
 //!
 //! ```text
 //! export MUJOCO_DYNAMIC_LINK_DIR=$HOME/.mujoco/mujoco-3.8.0/lib
@@ -14,7 +14,7 @@
 //!     --keys --viz --viz-endpoint tcp/127.0.0.1:7447
 //! ```
 //!
-//! articara（`cargo run --release --features viz`、モデルに namiashi_meas.misa
+//! articara（`cargo run --release --features viz`、モデルに namiashi_lw1.misa
 //! を開く）の Live gait feed で同じエンドポイントを差すと、指令（planned、
 //! ゴースト）と MuJoCo の実測（measured）が重なって描かれる。
 
@@ -72,7 +72,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     let misa_path = a
         .misa
         .clone()
-        .unwrap_or_else(|| "models/namiashi/namiashi_meas.misa".into());
+        .unwrap_or_else(|| "sim/tests/fixtures/namiashi/namiashi_lw1.misa".into());
 
     let mut home: Vec<(String, f64)> = Vec::with_capacity(n);
     for (i, ax) in axes.axes().iter().enumerate() {
@@ -85,7 +85,8 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         timestep_s: Some(PHYSICS_DT),
         actuator_kp: a.kp,
         actuator_kv: a.kv,
-        torque_scale: 1.0,
+        // misa の effort は連続定格なので、実機と同じ瞬時上限（2.5 N·m）まで上げる。
+        torque_scale: cfg.wbc.torque_scale,
         velocity_kv: 20.0,
         base_height_m: BASE_HEIGHT_M,
         home,
@@ -107,11 +108,12 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     let mut obs = Observation::empty(n, 4);
     let mut cmd = Command::idle(n);
     eprintln!(
-        "policy-sim: {misa_path}  kp={:.1} kv={:.2} 摩擦={:.2} 遅延={} サブステップ",
+        "policy-sim: {misa_path}  kp={:.1} kv={:.2} 摩擦={:.2} 遅延={} サブステップ トルク上限=定格×{:.2}",
         a.kp,
         a.kv,
         a.friction.unwrap_or(0.8),
-        a.delay_substeps
+        a.delay_substeps,
+        cfg.wbc.torque_scale
     );
 
     if a.viz {
