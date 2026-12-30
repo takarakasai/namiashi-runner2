@@ -26,6 +26,7 @@
 //! （別のバスに替える、など）hayaashi-runner の `KsmBridge` を手本に足す。
 
 mod gamepad;
+mod modes;
 mod nrl;
 mod operator;
 mod policy;

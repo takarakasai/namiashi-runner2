@@ -124,6 +124,13 @@ pub(crate) struct Args {
     pub yield_push: Option<f64>,
     /// しゃがんだときの前かがみ [°]（`nrl` の高さ指令つきだけ、src/nrl.rs）。
     pub lean: Option<f64>,
+    /// 動かしたまま切り替えられる方策（`nrl` だけ、src/modes.rs）。
+    pub also: Vec<String>,
+    /// パッドのボタンで手を振る（src/modes.rs）。
+    pub wave: bool,
+    /// sim だけ: 手を振り始める時刻と、次の方策へ替える時刻 [s]。
+    pub wave_at: Option<f64>,
+    pub switch_at: Vec<f64>,
     /// パッドで胴体を傾ける幅 [°]（`nrl` だけ。src/nrl.rs の set_tilt_target）。
     pub tilt_max: Option<f64>,
     /// 始めから傾けておく胴体のロール・ピッチ [°]。
@@ -152,6 +159,16 @@ impl Smoother {
         }
         self.y
     }
+
+    /// いま出している目標角。
+    pub(crate) fn now(&self) -> [f64; 12] {
+        self.y
+    }
+
+    /// 方策のほかから出した目標角に合わせる（次の [`Self::step`] はここから均す）。
+    pub(crate) fn set(&mut self, q: [f64; 12]) {
+        self.y = q;
+    }
 }
 
 fn usage() -> String {
@@ -161,11 +178,12 @@ fn usage() -> String {
      \x20  [--sbus] [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
      \x20  nrl の高さ指令つきだけ: [--height 0.245] [--height-min 0.16]（プロポの CH3・パッドの h 軸を下げるとここまで低くなる）\n\
      \x20  nrl だけ: [--mirror]（方策を左右入れ替えて回す。癖が方策のものか機体のものかの切り分け用）\n\
+     \x20  nrl だけ: [--also MODEL]...（パッドの許可 + next で次の方策へ）[--wave]（許可 + wave で手を振る）\n\
      \x20  nrl だけ: [--tilt-max 15]（パッドの傾けるボタン + 左スティックで胴体のロール・ピッチ °）[--roll 0] [--pitch 0]（始めの傾き °、右・前が下がる向きが正）\n\
      \x20  nrl だけ: [--yield-push 0.3]（立っているときに押されたら、その向きへ歩いて逃げる）\n\
      \x20  nrl の高さ指令つきだけ: [--lean 8]（しゃがむと前へかがむ °。高さ 0.20 m から入り、0.16 m 以下で全部）\n\
      \x20  目標角を均す: [--smooth 0.2..1]（1 = なし）\n\
-     \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4] [--joint-bias RR_calf=3,...]（原点のずれ °。測定角 = 本当の角 + これ） [--push-hand 90,0.2,0.3,3]（手で押し込む: 向き °, m/s, m, 始まり s） [--cmd-secs S]（S 秒で指令を 0 に）"
+     \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4] [--joint-bias RR_calf=3,...]（原点のずれ °。測定角 = 本当の角 + これ） [--push-hand 90,0.2,0.3,3]（手で押し込む: 向き °, m/s, m, 始まり s） [--cmd-secs S]（S 秒で指令を 0 に） [--wave-at S] [--switch-at S]...（S 秒で手を振る / 次の方策へ）"
         .into()
 }
 
@@ -209,6 +227,10 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         smooth: 1.0,
         yield_push: None,
         lean: None,
+        also: Vec::new(),
+        wave: false,
+        wave_at: None,
+        switch_at: Vec::new(),
         tilt_max: None,
         tilt: [0.0; 2],
         push_hand: None,
@@ -292,6 +314,10 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                 }
                 out.lean = Some(d);
             }
+            "--also" => out.also.push(val(&mut it, "--also")?.to_string()),
+            "--wave" => out.wave = true,
+            "--wave-at" => out.wave_at = Some(num(&mut it, "--wave-at")?),
+            "--switch-at" => out.switch_at.push(num(&mut it, "--switch-at")?),
             o @ ("--tilt-max" | "--roll" | "--pitch") => {
                 let (d, m) = (num(&mut it, o)?, crate::nrl::TILT_MAX_DEG);
                 if !(-m..=m).contains(&d) || (o == "--tilt-max" && d <= 0.0) {
@@ -347,6 +373,12 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
     if (out.tilt_max.is_some() || out.tilt != [0.0; 2]) && out.contract != Contract::Nrl {
         return Err("--tilt-max / --roll / --pitch は --contract nrl だけです".into());
     }
+    if (out.wave || out.wave_at.is_some() || !out.also.is_empty()) && (out.contract != Contract::Nrl || out.mirror || out.hold) {
+        return Err("--also / --wave は --contract nrl だけで、--mirror・--hold とは使えません".into());
+    }
+    if (out.wave_at.is_some() || !out.switch_at.is_empty()) && !out.sim {
+        return Err("--wave-at・--switch-at は --sim だけです".into());
+    }
     if out.tilt_max.is_some() && !out.gamepad {
         return Err("--tilt-max は --gamepad で使います".into());
     }
@@ -399,7 +431,7 @@ impl Recorder {
                 head.push_str(&format!(",{pre}{i}"));
             }
         }
-        head.push_str(",vbus,fault,cmd_h,cmd_roll,cmd_pitch\n");
+        head.push_str(",vbus,fault,cmd_h,cmd_roll,cmd_pitch,mode\n");
         w.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
         Ok(Self { w, n: 0 })
     }
@@ -414,6 +446,7 @@ impl Recorder {
         obs: &Observation,
         height: Option<f64>,
         tilt: [f64; 2],
+        mode: i32,
     ) {
         let mut line = format!("{t:.3},{:.4},{:.4},{:.4}", cmd[0], cmd[1], cmd[2]);
         for v in q_des.iter().chain(inp.joint_q_isaac.iter()).chain(inp.joint_dq_isaac.iter()) {
@@ -437,7 +470,7 @@ impl Recorder {
         if let Some(h) = height {
             line.push_str(&format!("{h:.4}"));
         }
-        line.push_str(&format!(",{:.4},{:.4}\n", tilt[0], tilt[1]));
+        line.push_str(&format!(",{:.4},{:.4},{mode}\n", tilt[0], tilt[1]));
         if self.w.write_all(line.as_bytes()).is_ok() {
             self.n += 1;
         }
@@ -793,6 +826,15 @@ impl Contract {
     }
 }
 
+/// `--also` の方策を読んで、切り替えの用意をする。
+pub(crate) fn load_modes(a: &Args, ctl: &Controller) -> Result<crate::modes::Modes, String> {
+    let others = a.also.iter().map(|m| crate::nrl::NrlController::load(m)).collect::<Result<Vec<_>, _>>()?;
+    for (i, o) in others.iter().enumerate() {
+        eprintln!("policy: 切り替え先 {} = {}\r", i + 1, o.c.run);
+    }
+    crate::modes::Modes::new(ctl, others, a.wave || a.wave_at.is_some())
+}
+
 pub(crate) fn load_controller(a: &Args) -> Result<Controller, String> {
     use misa_policy_runner::namiashi::RefGaitCfg;
     if a.contract == Contract::Nrl {
@@ -919,6 +961,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     // 実機に触れる前に開く（見つからなければここで止まる）。
     let pad = open_gamepad(&a)?;
     let mut ctl = load_controller(&a)?;
+    let mut modes = load_modes(&a, &ctl)?;
     let cfg = AppConfig::load(&a.robot)?;
     log::info!("ロボット {} のプロファイル {} を読みました", cfg.name, a.robot);
 
@@ -1183,12 +1226,15 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             cmd_user[1] = vy_now;
         }
         still = if cmd_user == [0.0; 3] { still.saturating_add(1) } else { 0 };
+        if modes.waving() {
+            cmd_user = [0.0; 3];
+        }
         let mut cmd_now = match servo.as_mut() {
             Some(sv) => sv.apply(obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0), cmd_user, CONTROL_DT),
             None => cmd_user,
         };
         if let (Some(y), Ok((inp, _))) = (yielder.as_mut(), obs_input(&obs)) {
-            if let Some(c) = yield_cmd(y, &mut ctl, &inp, ending || cmd_user != [0.0; 3], &mut yield_h) {
+            if let Some(c) = yield_cmd(y, &mut ctl, &inp, ending || cmd_user != [0.0; 3] || modes.waving(), &mut yield_h) {
                 cmd_now = c;
                 still = 0;
             }
@@ -1210,7 +1256,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 if invalid {
                     faults += 1;
                 } else if !a.hold {
-                    match ctl.tick(&inp, cmd_now) {
+                    let req = if ending { Default::default() } else { op.as_ref().map_or(Default::default(), Operator::request) };
+                    if let Some(q) = modes.step(&mut ctl, &mut smooth, &inp, req, cmd_now == [0.0; 3], tilt, CONTROL_DT) {
+                        (held, faults, still) = (q, 0, 0);
+                    } else {
+                      match ctl.tick(&inp, cmd_now) {
                         Ok(q) => {
                             held = smooth.step(q);
                             faults = 0;
@@ -1220,12 +1270,13 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                             eprintln!("policy: 推論失敗（保持）: {e}\r");
                             held = smooth.step(ctl.hold());
                         }
+                      }
                     }
                 }
                 if let Some(r) = rec.as_mut() {
                     let rpy = obs.imu.map(|i| i.rpy_rad).unwrap_or([0.0; 3]);
                     let q_des = if a.hold { default_isaac } else { held };
-                    r.row(run_start.elapsed().as_secs_f64(), cmd_now, &q_des, &inp, rpy, &obs, ctl.height(), ctl.tilt());
+                    r.row(run_start.elapsed().as_secs_f64(), cmd_now, &q_des, &inp, rpy, &obs, ctl.height(), ctl.tilt(), modes.code());
                 }
             }
             Err(e) => {

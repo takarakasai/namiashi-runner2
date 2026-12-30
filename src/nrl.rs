@@ -233,7 +233,7 @@ fn to_level([r, p]: [f64; 2], v: [f64; 3]) -> [f64; 3] {
 }
 
 /// [`to_level`] の逆。
-fn to_tilted([r, p]: [f64; 2], v: [f64; 3]) -> [f64; 3] {
+pub(crate) fn to_tilted([r, p]: [f64; 2], v: [f64; 3]) -> [f64; 3] {
     let ((sr, cr), (sp, cp)) = (r.sin_cos(), p.sin_cos());
     let (x, z) = (cp * v[0] - sp * v[2], sp * v[0] + cp * v[2]);
     [x, cr * v[1] + sr * z, cr * z - sr * v[1]]
@@ -407,40 +407,16 @@ impl NrlController {
 
     fn tick_plain(&mut self, inp: &NamiashiObsInput, cmd_target: [f64; 3]) -> Result<[f64; 12], String> {
         let target = self.c.clamp_cmd(cmd_target);
+        if let Some(hc) = &self.c.height_cmd {
+            let lim = hc.ramp_m_per_s * self.c.dt;
+            self.h += (self.h_target - self.h).clamp(-lim, lim);
+        }
         for k in 0..3 {
             let ramp = self.lin_ramp.filter(|_| k < 2).unwrap_or(self.c.cmd_ramp[k]);
             let lim = ramp * self.c.dt;
             self.cmd[k] += (target[k] - self.cmd[k]).clamp(-lim, lim);
         }
-        let mut f = vec![0.0f32; self.c.frame];
-        for k in 0..3 {
-            f[k] = self.cmd[k] as f32;
-        }
-        // 高さ指令つきは指令の直後に h、残りは 1 つずれる
-        let o = if let Some(hc) = &self.c.height_cmd {
-            let lim = hc.ramp_m_per_s * self.c.dt;
-            self.h += (self.h_target - self.h).clamp(-lim, lim);
-            f[3] = self.h as f32;
-            4
-        } else {
-            3
-        };
-        for k in 0..3 {
-            f[o + k] = inp.gyro_rad_s[k] as f32;
-            f[o + 3 + k] = inp.gravity_b[k] as f32;
-        }
-        for (i, &k) in self.c.policy_to_isaac.iter().enumerate() {
-            f[o + 6 + i] = (inp.joint_q_isaac[k] - self.c.default_q[i]) as f32;
-            f[o + 18 + i] = inp.joint_dq_isaac[k] as f32;
-            f[o + 30 + i] = self.last_action[i] as f32;
-        }
-        let first = self.hist.is_empty();
-        if first {
-            self.hist = vec![f; self.c.n_hist];
-        } else {
-            self.hist.remove(0);
-            self.hist.push(f);
-        }
+        let first = self.push_frame(inp);
         let mut obs: Vec<f32> = Vec::with_capacity(self.c.n_in);
         for h in &self.hist {
             obs.extend_from_slice(h);
@@ -465,6 +441,71 @@ impl NrlController {
         self.held = q;
         self.t += self.c.dt;
         Ok(q)
+    }
+
+    /// 方策を回さずに、観測の履歴だけ進める。`q_des` は代わりに出している目標角（Isaac 型順）で、方策には自分の前回の動作に見せる。
+    pub(crate) fn observe(&mut self, inp: &NamiashiObsInput, q_des: [f64; 12]) {
+        self.push_frame(inp);
+        for (i, &k) in self.c.policy_to_isaac.iter().enumerate() {
+            self.last_action[i] = (q_des[k] - self.c.default_q[i]) / self.c.action_scale;
+        }
+        self.held = q_des;
+        self.t += self.c.dt;
+    }
+
+    /// 指令 0・標準の高さ・傾きなしで落ち着いている。
+    pub(crate) fn at_rest(&self) -> bool {
+        self.cmd == [0.0; 3] && self.tilt() == [0.0; 2] && !self.mirror && self.c.height_cmd.as_ref().is_none_or(|h| (self.h - h.stand).abs() < 1e-3)
+    }
+
+    /// 動かしたまま切り替えられるか（観測と動作の並びが同じか）。
+    pub(crate) fn compatible(&self, o: &Self) -> Result<(), String> {
+        let (a, b) = (&self.c, &o.c);
+        let same = (a.n_in, a.n_hist, a.frame, a.has_height()) == (b.n_in, b.n_hist, b.frame, b.has_height())
+            && a.policy_to_isaac == b.policy_to_isaac
+            && a.default_q == b.default_q
+            && a.action_scale == b.action_scale;
+        if same { Ok(()) } else { Err(format!("--also: {} は {} と観測か動作の形が違うので、切り替えられません", b.run, a.run)) }
+    }
+
+    /// `from` の続きから動かす（指令・高さ・傾き・位相・観測の履歴・前回の動作を引き継ぐ）。
+    pub(crate) fn take_over(&mut self, from: &Self) {
+        (self.cmd, self.phi, self.h, self.h_target) = (from.cmd, from.phi, from.h, from.h_target);
+        (self.hist, self.last_action, self.held, self.t) = (from.hist.clone(), from.last_action, from.held, from.t);
+        (self.mirror, self.lin_ramp, self.lean_max, self.lean) = (from.mirror, from.lin_ramp, from.lean_max, from.lean);
+        (self.tilt_target, self.tilt) = (from.tilt_target, from.tilt);
+    }
+
+    /// 今の指令と観測で 1 フレーム作り、履歴に足す。最初のフレームなら true（履歴を全部それで埋める）。
+    fn push_frame(&mut self, inp: &NamiashiObsInput) -> bool {
+        let mut f = vec![0.0f32; self.c.frame];
+        for k in 0..3 {
+            f[k] = self.cmd[k] as f32;
+        }
+        // 高さ指令つきは指令の直後に h、残りは 1 つずれる
+        let o = if self.c.has_height() {
+            f[3] = self.h as f32;
+            4
+        } else {
+            3
+        };
+        for k in 0..3 {
+            f[o + k] = inp.gyro_rad_s[k] as f32;
+            f[o + 3 + k] = inp.gravity_b[k] as f32;
+        }
+        for (i, &k) in self.c.policy_to_isaac.iter().enumerate() {
+            f[o + 6 + i] = (inp.joint_q_isaac[k] - self.c.default_q[i]) as f32;
+            f[o + 18 + i] = inp.joint_dq_isaac[k] as f32;
+            f[o + 30 + i] = self.last_action[i] as f32;
+        }
+        let first = self.hist.is_empty();
+        if first {
+            self.hist = vec![f; self.c.n_hist];
+        } else {
+            self.hist.remove(0);
+            self.hist.push(f);
+        }
+        first
     }
 }
 

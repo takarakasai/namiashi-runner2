@@ -64,6 +64,7 @@ fn check_viz_port(endpoint: &str) -> Result<(), String> {
 
 pub(crate) fn run(a: &Args) -> Result<(), String> {
     let mut ctl = load_controller(a)?;
+    let mut modes = crate::policy::load_modes(a, &ctl)?;
     let stance = ctl.default_pose_isaac();
     let cfg = AppConfig::load(&a.robot)?;
     let layout = misa_runner::snapshot::axis_layout(&cfg)?;
@@ -236,6 +237,9 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
             vy_now = crate::policy::slew(vy_now, cmd_user[1], rate, CONTROL_DT);
             cmd_user[1] = vy_now;
         }
+        if modes.waving() {
+            cmd_user = [0.0; 3];
+        }
         let mut cmd_now = match servo.as_mut() {
             Some(sv) => sv.apply(obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0), cmd_user, CONTROL_DT),
             None => cmd_user,
@@ -245,7 +249,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
             *q += b;
         }
         if let Some(y) = yielder.as_mut() {
-            if let Some(c) = crate::policy::yield_cmd(y, &mut ctl, &inp, cmd_user != [0.0; 3], &mut yield_h) {
+            if let Some(c) = crate::policy::yield_cmd(y, &mut ctl, &inp, cmd_user != [0.0; 3] || modes.waving(), &mut yield_h) {
                 cmd_now = c;
             }
         }
@@ -263,7 +267,13 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
             fell = Some(format!("t={t:.1}s 高さ {:.2} m / 傾き {:.0}°", base[2], tilt.to_degrees()));
             break;
         }
-        if !a.hold {
+        let mut req = op.as_ref().map_or(Default::default(), |o| o.request());
+        let due = |s: f64| (t - s).abs() < CONTROL_DT / 2.0;
+        req.wave |= a.wave_at.is_some_and(due);
+        req.next_policy |= a.switch_at.iter().copied().any(due);
+        if let Some(q) = (!a.hold).then(|| modes.step(&mut ctl, &mut smooth, &inp, req, cmd_now == [0.0; 3], tilt, CONTROL_DT)).flatten() {
+            held = q;
+        } else if !a.hold {
             match ctl.tick(&inp, cmd_now) {
                 Ok(q) => held = smooth.step(q),
                 Err(e) => {
@@ -275,7 +285,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         if let Some(r) = rec.as_mut() {
             let rpy = obs.imu.map(|i| i.rpy_rad).unwrap_or([0.0; 3]);
             let q_des = if a.hold { DEFAULT_ISAAC } else { held };
-            r.row(t, cmd_now, &q_des, &inp, rpy, &obs, ctl.height(), ctl.tilt());
+            r.row(t, cmd_now, &q_des, &inp, rpy, &obs, ctl.height(), ctl.tilt(), modes.code());
         }
         ring.push_back(if a.hold { DEFAULT_ISAAC } else { held });
         let delayed = ring.pop_front().unwrap_or(DEFAULT_ISAAC);
