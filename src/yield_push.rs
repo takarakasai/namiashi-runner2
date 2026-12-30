@@ -30,14 +30,14 @@ const BURST_TICKS: u64 = 500;
 const REST_TICKS: u32 = 500;
 
 /// LW1 の脚の寸法 [m]（namiashi_rl の assets/namiashi.xml と同じ）。
-const HIP_X: f64 = 0.148;
+pub(crate) const HIP_X: f64 = 0.148;
 const HIP_Y: f64 = 0.034;
 const THIGH_Y: f64 = 0.07513;
 const THIGH: f64 = 0.15226;
 const CALF: f64 = 0.1528;
 
 /// 足先の位置（胴体の座標）。`q` は Isaac 型順（股 4・腿 4・膝 4、それぞれ FL FR RL RR）。
-fn foot(q: &[f64; 12], leg: usize) -> [f64; 3] {
+pub(crate) fn foot(q: &[f64; 12], leg: usize) -> [f64; 3] {
     let front = if leg < 2 { 1.0 } else { -1.0 };
     let left = if leg % 2 == 0 { 1.0 } else { -1.0 };
     let (hip, th, ca) = (q[leg], q[4 + leg], q[8 + leg]);

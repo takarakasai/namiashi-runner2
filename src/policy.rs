@@ -122,6 +122,8 @@ pub(crate) struct Args {
     pub smooth: f64,
     /// 立っているときに押されたら、押された向きへこの速さ [m/s] で歩いて逃げる（`nrl` だけ、src/yield_push.rs）。
     pub yield_push: Option<f64>,
+    /// しゃがんだときの前かがみ [°]（`nrl` の高さ指令つきだけ、src/nrl.rs）。
+    pub lean: Option<f64>,
     /// `--sim` だけ: 手で押し込む [向き °（0 = 前へ、90 = 左へ）, 速さ m/s, 距離 m, 始まり s]。
     pub push_hand: Option<[f64; 4]>,
     /// `--sim` だけ: この時間 [s] で指令を 0 にする（歩いて止まる試験）。
@@ -156,6 +158,7 @@ fn usage() -> String {
      \x20  nrl の高さ指令つきだけ: [--height 0.245] [--height-min 0.16]（プロポの CH3・パッドの h 軸を下げるとここまで低くなる）\n\
      \x20  nrl だけ: [--mirror]（方策を左右入れ替えて回す。癖が方策のものか機体のものかの切り分け用）\n\
      \x20  nrl だけ: [--yield-push 0.3]（立っているときに押されたら、その向きへ歩いて逃げる）\n\
+     \x20  nrl の高さ指令つきだけ: [--lean 8]（しゃがむと前へかがむ °。高さ 0.20 m から入り、0.16 m 以下で全部）\n\
      \x20  目標角を均す: [--smooth 0.2..1]（1 = なし）\n\
      \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4] [--joint-bias RR_calf=3,...]（原点のずれ °。測定角 = 本当の角 + これ） [--push-hand 90,0.2,0.3,3]（手で押し込む: 向き °, m/s, m, 始まり s） [--cmd-secs S]（S 秒で指令を 0 に）"
         .into()
@@ -200,6 +203,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         mirror: false,
         smooth: 1.0,
         yield_push: None,
+        lean: None,
         push_hand: None,
         cmd_secs: None,
     };
@@ -274,6 +278,13 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                     return Err(format!("--smooth は 0.2〜1（{}）", out.smooth));
                 }
             }
+            "--lean" => {
+                let d = num(&mut it, "--lean")?;
+                if !(d > 0.0 && d <= crate::nrl::LEAN_MAX_DEG) {
+                    return Err(format!("--lean は 0 より大きく {}° まで（{d}）", crate::nrl::LEAN_MAX_DEG));
+                }
+                out.lean = Some(d);
+            }
             "--yield-push" => {
                 let v = num(&mut it, "--yield-push")?;
                 if !(0.1..=0.3).contains(&v) {
@@ -311,6 +322,9 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
     }
     if out.height_min.is_some() && (out.sim || !(out.sbus || out.gamepad)) {
         return Err("--height-min は実機の --sbus（CH3）か --gamepad（h 軸）で使います".into());
+    }
+    if out.lean.is_some() && out.contract != Contract::Nrl {
+        return Err("--lean は --contract nrl だけです".into());
     }
     if out.yield_push.is_some() && out.contract != Contract::Nrl {
         return Err("--yield-push は --contract nrl だけです".into());
@@ -650,6 +664,14 @@ impl Controller {
         }
     }
 
+    /// 今の前かがみ [rad]（`--lean`）。
+    fn lean(&self) -> f64 {
+        match self {
+            Controller::Ref(_) => 0.0,
+            Controller::Nrl(c) => c.lean(),
+        }
+    }
+
     /// 状態表示の追記（nrl: ランプ後の指令と歩容の位相）。
     pub(crate) fn status(&self) -> String {
         match self {
@@ -657,7 +679,8 @@ impl Controller {
             Controller::Nrl(c) => {
                 let r = c.ramped_cmd();
                 let h = c.height().map_or(String::new(), |h| format!("h={h:.3} "));
-                format!("ramp=({:+.2},{:+.2},{:+.2}) {h}φ={:.2} ", r[0], r[1], r[2], c.phase())
+                let l = if c.lean_max > 0.0 { format!("lean={:.0}° ", c.lean().to_degrees()) } else { String::new() };
+                format!("ramp=({:+.2},{:+.2},{:+.2}) {h}{l}φ={:.2} ", r[0], r[1], r[2], c.phase())
             }
         }
     }
@@ -693,7 +716,8 @@ pub(crate) fn yield_cmd(
     driving: bool,
     last_h: &mut Option<f64>,
 ) -> Option<[f64; 3]> {
-    let h = ctl.height();
+    // 高さか前かがみが変わっている間は、胴が足先に対して動くので見ない
+    let h = ctl.height().map(|h| h + ctl.lean());
     let settled = h == *last_h && ctl.ramped_lin() == [0.0; 2];
     *last_h = h;
     let c = y.step(&inp.joint_q_isaac, inp.gravity_b, driving, settled, CONTROL_DT);
@@ -741,6 +765,13 @@ pub(crate) fn load_controller(a: &Args) -> Result<Controller, String> {
     if a.contract == Contract::Nrl {
         let mut ctl = crate::nrl::NrlController::load(&a.model)?;
         ctl.mirror = a.mirror;
+        if let Some(d) = a.lean {
+            if ctl.height().is_none() {
+                return Err("--lean には高さ指令つきの方策が要ります".into());
+            }
+            ctl.lean_max = d.to_radians();
+            eprintln!("policy: しゃがむと {d:.0}° 前へかがみます\r");
+        }
         let h = match a.height {
             Some(h) => Some(ctl.set_height_target(h)?),
             None => ctl.height(),

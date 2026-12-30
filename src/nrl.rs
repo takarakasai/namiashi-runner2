@@ -212,6 +212,36 @@ impl NrlPolicy {
     }
 }
 
+/// `--lean`: 高さの指令がこれ以上なら前かがみなし、[`LEAN_FULL_H`] 以下で全部 [m]。間は直線。
+const LEAN_NONE_H: f64 = 0.20;
+const LEAN_FULL_H: f64 = 0.16;
+/// 前かがみの角度が変わる速さ [rad/s]。
+const LEAN_RATE: f64 = 10.0_f64.to_radians();
+/// `--lean` の上限 [°]。高さ 0.12 m で前の膝の目標が −2.6 rad になり、可動域（−2.705）に近い。
+pub(crate) const LEAN_MAX_DEG: f64 = 10.0;
+/// 足先を股の真下に保って腿を 1 rad 曲げたときに下がる高さ [m]（namiashi_rl の mdp_height.HEIGHT_SLOPE）。
+const HEIGHT_SLOPE: f64 = 0.251;
+
+/// 前かがみ `th` [rad]（前が下がる向きが正）の立ち方と、水平な立ち方との関節角の差（Isaac 型順）。
+/// 前の股を下げて後ろの股を上げ、腿は傾いた分だけ戻して足先を股の真下に残す。
+fn lean_offset(th: f64) -> [f64; 12] {
+    std::array::from_fn(|i| {
+        let front = if i % 4 < 2 { 1.0 } else { -1.0 };
+        let bend = front * crate::yield_push::HIP_X * th.sin() / HEIGHT_SLOPE;
+        match i / 4 {
+            0 => 0.0,
+            1 => bend - th,
+            _ => -2.0 * bend,
+        }
+    })
+}
+
+/// 傾き `th` の胴体で測った重力の向きを、水平な胴体で測った値に直す。
+fn level_gravity(g: [f64; 3], th: f64) -> [f64; 3] {
+    let (s, c) = th.sin_cos();
+    [c * g[0] + s * g[2], g[1], c * g[2] - s * g[0]]
+}
+
 /// 左右の鏡像（namiashi_rl の symmetry.py と同じ規則）。Isaac 型順は股 4・腿 4・膝 4、それぞれ FL FR RL RR。
 fn mirror_joints(q: &[f64; 12]) -> [f64; 12] {
     std::array::from_fn(|i| if i < 4 { -q[i ^ 1] } else { q[i ^ 1] })
@@ -235,6 +265,9 @@ pub(crate) struct NrlController {
     pub(crate) mirror: bool,
     /// 前後・横の指令の変化の速さを、学習の値より上げる [m/s²]（`--yield-push` で逃げるときだけ）。
     pub(crate) lin_ramp: Option<f64>,
+    /// しゃがんだときの前かがみ [rad]（`--lean`）と、その今の値。
+    pub(crate) lean_max: f64,
+    lean: f64,
 }
 
 impl NrlController {
@@ -244,7 +277,7 @@ impl NrlController {
         let policy = NrlPolicy::load(model, c.n_in)?;
         let held = c.default_isaac();
         let h = c.height_cmd.as_ref().map_or(0.0, |h| h.stand);
-        Ok(Self { c, policy, cmd: [0.0; 3], phi: 0.0, h, h_target: h, hist: Vec::new(), last_action: [0.0; N_ACT], held, t: 0.0, mirror: false, lin_ramp: None })
+        Ok(Self { c, policy, cmd: [0.0; 3], phi: 0.0, h, h_target: h, hist: Vec::new(), last_action: [0.0; N_ACT], held, t: 0.0, mirror: false, lin_ramp: None, lean_max: 0.0, lean: 0.0 })
     }
 
     /// 高さの指令の目標 [m]（学習の範囲にクランプ）。高さ指令なしの方策では Err。
@@ -275,7 +308,13 @@ impl NrlController {
         self.hist.clear();
         self.last_action = [0.0; N_ACT];
         self.held = self.c.default_isaac();
+        self.lean = 0.0;
         self.t = 0.0;
+    }
+
+    /// 今の前かがみ [rad]。
+    pub(crate) fn lean(&self) -> f64 {
+        self.lean
     }
 
     pub(crate) fn hold(&self) -> [f64; 12] {
@@ -295,8 +334,29 @@ impl NrlController {
     }
 
     /// 1 tick。`cmd_target` は学習の範囲にクランプしてからランプする。返り値は q_des（Isaac 型順）。
-    /// `mirror` なら、鏡に映した世界で方策を回して、出てきた目標角を元へ戻す。
+    /// `lean_max` があれば、方策には水平に立っているように見せて、目標角のほうへ前かがみの分を足す。
+    /// 方策は前かがみを学習していない（学習では指令の半分しか傾かなかった。この方法なら sim で 8° の指令に 7〜9°）。
     pub(crate) fn tick(&mut self, inp: &NamiashiObsInput, cmd_target: [f64; 3]) -> Result<[f64; 12], String> {
+        if self.lean_max == 0.0 {
+            return self.tick_mirror(inp, cmd_target);
+        }
+        let want = self.lean_max * ((LEAN_NONE_H - self.h) / (LEAN_NONE_H - LEAN_FULL_H)).clamp(0.0, 1.0);
+        let lim = LEAN_RATE * self.c.dt;
+        self.lean += (want - self.lean).clamp(-lim, lim);
+        let dq = lean_offset(self.lean);
+        let level = NamiashiObsInput {
+            gyro_rad_s: inp.gyro_rad_s,
+            gravity_b: level_gravity(inp.gravity_b, self.lean),
+            joint_q_isaac: std::array::from_fn(|i| inp.joint_q_isaac[i] - dq[i]),
+            joint_dq_isaac: inp.joint_dq_isaac,
+        };
+        let q = self.tick_mirror(&level, cmd_target)?;
+        self.held = std::array::from_fn(|i| q[i] + dq[i]);
+        Ok(self.held)
+    }
+
+    /// `mirror` なら、鏡に映した世界で方策を回して、出てきた目標角を元へ戻す。
+    fn tick_mirror(&mut self, inp: &NamiashiObsInput, cmd_target: [f64; 3]) -> Result<[f64; 12], String> {
         if !self.mirror {
             return self.tick_plain(inp, cmd_target);
         }
@@ -474,6 +534,67 @@ mod tests {
             }
             assert_eq!(ctl.hold(), q);
         }
+    }
+
+    /// 前かがみの差を足すと、傾いた胴体でも 4 つの足先が同じ高さで、股の真下に残る。
+    #[test]
+    fn lean_offset_keeps_the_feet_level() {
+        for deg in [4.0_f64, 8.0, 10.0] {
+            let th = deg.to_radians();
+            // 前かがみが入る高さ 0.20〜0.14 m の腿の曲げ。HEIGHT_SLOPE は直線の近似なので、約 1° は残る
+            for bend in [0.9, 1.1] {
+                let d = lean_offset(th);
+                let q: [f64; 12] = std::array::from_fn(|i| d[i] + [0.0, bend, -2.0 * bend][i / 4]);
+                // 前が th 下がった胴体の座標 → 水平な座標
+                let world = |p: [f64; 3]| [th.cos() * p[0] + th.sin() * p[2], -th.sin() * p[0] + th.cos() * p[2]];
+                let feet: Vec<_> = (0..4).map(|l| world(crate::yield_push::foot(&q, l))).collect();
+                for (l, f) in feet.iter().enumerate() {
+                    let hip = if l < 2 { 1.0 } else { -1.0 } * crate::yield_push::HIP_X * th.cos();
+                    assert!((f[1] - feet[0][1]).abs() < 0.006, "{deg}° 脚 {l}: {feet:?}");
+                    assert!((f[0] - hip).abs() < 0.006, "{deg}° 脚 {l}: {f:?} 股 {hip}");
+                }
+            }
+            // そのとき IMU が測る重力は、方策には真下に見える
+            let g = level_gravity([th.sin(), 0.0, -th.cos()], th);
+            assert!(g[0].abs() < 1e-12 && (g[2] + 1.0).abs() < 1e-12, "{g:?}");
+        }
+    }
+
+    /// 前かがみは、しゃがんだときだけ、決めた速さで入って、立てば戻る。方策の出力はずらした分しか変わらない。
+    #[test]
+    fn lean_follows_the_height() {
+        let load = || NrlController::load(&format!("{DIR}/t45_model_1499.onnx")).expect("load");
+        let (mut a, mut b) = (load(), load());
+        a.lean_max = 8.0_f64.to_radians();
+        let q0 = a.default_pose_isaac();
+        let mut last = 0.0;
+        for (h, want) in [(0.245, 0.0), (0.16, 8.0), (0.18, 4.0), (0.20, 0.0)] {
+            a.set_height_target(h).unwrap();
+            b.set_height_target(h).unwrap();
+            for _ in 0..150 {
+                // a には、b と同じ関節と姿勢を、次の tick の前かがみの分だけずらして見せる
+                let mut probe = a.lean;
+                let w = a.lean_max * ((LEAN_NONE_H - a.h) / (LEAN_NONE_H - LEAN_FULL_H)).clamp(0.0, 1.0);
+                probe += (w - probe).clamp(-LEAN_RATE * a.c.dt, LEAN_RATE * a.c.dt);
+                let dq = lean_offset(probe);
+                let level = NamiashiObsInput { gyro_rad_s: [0.0; 3], gravity_b: [0.0, 0.0, -1.0], joint_q_isaac: q0, joint_dq_isaac: [0.0; 12] };
+                let tilted = NamiashiObsInput {
+                    gravity_b: [probe.sin(), 0.0, -probe.cos()],
+                    joint_q_isaac: std::array::from_fn(|i| q0[i] + dq[i]),
+                    ..level
+                };
+                let (qa, qb) = (a.tick(&tilted, [0.0; 3]).unwrap(), b.tick(&level, [0.0; 3]).unwrap());
+                assert!((a.lean() - last).abs() <= LEAN_RATE * a.c.dt + 1e-12);
+                last = a.lean();
+                for i in 0..12 {
+                    assert!((qa[i] - qb[i] - dq[i]).abs() < 1e-3, "関節 {i}: {} vs {} + {}", qa[i], qb[i], dq[i]);
+                }
+                assert_eq!(a.hold(), qa);
+            }
+            assert!((a.lean().to_degrees() - want).abs() < 1e-6, "h {h}: {}", a.lean().to_degrees());
+        }
+        a.reset();
+        assert_eq!(a.lean(), 0.0);
     }
 
     #[test]
