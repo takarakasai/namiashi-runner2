@@ -196,8 +196,8 @@ pub(crate) struct Operator {
     height: Option<f64>,
     /// いまの傾きのスティック。
     tilt: Option<[f64; 2]>,
-    /// 前の周期に押されていたボタン（手を振る、次の方策）と、新しく押されたもの。
-    held: [bool; 2],
+    /// 前の周期に押されていたボタン（手を振る、次の方策、モデルベース）と、新しく押されたもの。
+    held: [bool; 3],
     request: crate::modes::Request,
     clamp: CmdClamp,
     quit: Arc<AtomicBool>,
@@ -216,7 +216,7 @@ impl Operator {
         if sbus.is_some() {
             eprintln!("policy: S.BUS — CH5 脱力 = ブレーキで沈めて脱力・終了 / 初期姿勢 = 速度 0 / 歩行 = スティックで操縦\r");
         }
-        Self { arb: Arbiter::default(), sbus, pad: out, has_pad, pad_relax, relax_done: 0, height: None, tilt: None, held: [false; 2], request: Default::default(), clamp, quit, threads, last: None }
+        Self { arb: Arbiter::default(), sbus, pad: out, has_pad, pad_relax, relax_done: 0, height: None, tilt: None, held: [false; 3], request: Default::default(), clamp, quit, threads, last: None }
     }
 
     /// 立つ操作（CH5 の 脱力 → 初期姿勢、またはパッドの許可ボタン + stand）を待つ。終了操作なら false。
@@ -264,8 +264,8 @@ impl Operator {
         let action = self.arb.decide(s.as_ref(), &pad, &self.clamp);
         self.height = if self.arb.pad_drives { pad.height } else { s.filter(|s| s.link).map(|s| s.height) };
         self.tilt = pad.tilt.filter(|_| self.arb.pad_drives);
-        let now = [pad.wave, pad.next].map(|b| b && self.arb.pad_drives);
-        self.request = crate::modes::Request { wave: now[0] && !self.held[0], next_policy: now[1] && !self.held[1] };
+        let now = [pad.wave, pad.next, pad.model].map(|b| b && self.arb.pad_drives);
+        self.request = crate::modes::Request { wave: now[0] && !self.held[0], next_policy: now[1] && !self.held[1], walker: now[2] && !self.held[2] };
         self.held = now;
         action
     }

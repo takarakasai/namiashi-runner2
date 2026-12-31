@@ -131,6 +131,12 @@ pub(crate) struct Args {
     /// sim だけ: 手を振り始める時刻と、次の方策へ替える時刻 [s]。
     pub wave_at: Option<f64>,
     pub switch_at: Vec<f64>,
+    /// モデルベースの歩行（MPC + WBC、src/walker.rs）へも切り替えられるようにする、その歩容。
+    pub mbc: Option<misa_runner::misa_core::GaitSelect>,
+    /// `--mbc` で WBC（と MPC）を使わない。
+    pub mbc_no_wbc: bool,
+    /// sim だけ: 方策とモデルベースを切り替える時刻 [s]。
+    pub mbc_at: Vec<f64>,
     /// パッドで胴体を傾ける幅 [°]（`nrl` だけ。src/nrl.rs の set_tilt_target）。
     pub tilt_max: Option<f64>,
     /// 始めから傾けておく胴体のロール・ピッチ [°]。
@@ -179,11 +185,12 @@ fn usage() -> String {
      \x20  nrl の高さ指令つきだけ: [--height 0.245] [--height-min 0.16]（プロポの CH3・パッドの h 軸を下げるとここまで低くなる）\n\
      \x20  nrl だけ: [--mirror]（方策を左右入れ替えて回す。癖が方策のものか機体のものかの切り分け用）\n\
      \x20  nrl だけ: [--also MODEL]...（パッドの許可 + next で次の方策へ）[--wave]（許可 + wave で手を振る）\n\
+     \x20  nrl だけ: [--mbc walk|trot|crawl]（許可 + model で、方策 ↔ モデルベースの歩行）[--mbc-no-wbc]\n\
      \x20  nrl だけ: [--tilt-max 15]（パッドの傾けるボタン + 左スティックで胴体のロール・ピッチ °）[--roll 0] [--pitch 0]（始めの傾き °、右・前が下がる向きが正）\n\
      \x20  nrl だけ: [--yield-push 0.3]（立っているときに押されたら、その向きへ歩いて逃げる）\n\
      \x20  nrl の高さ指令つきだけ: [--lean 8]（しゃがむと前へかがむ °。高さ 0.20 m から入り、0.16 m 以下で全部）\n\
      \x20  目標角を均す: [--smooth 0.2..1]（1 = なし）\n\
-     \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4] [--joint-bias RR_calf=3,...]（原点のずれ °。測定角 = 本当の角 + これ） [--push-hand 90,0.2,0.3,3]（手で押し込む: 向き °, m/s, m, 始まり s） [--cmd-secs S]（S 秒で指令を 0 に） [--wave-at S] [--switch-at S]...（S 秒で手を振る / 次の方策へ）"
+     \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4] [--joint-bias RR_calf=3,...]（原点のずれ °。測定角 = 本当の角 + これ） [--push-hand 90,0.2,0.3,3]（手で押し込む: 向き °, m/s, m, 始まり s） [--cmd-secs S]（S 秒で指令を 0 に） [--wave-at S] [--switch-at S]... [--mbc-at S]...（S 秒で手を振る / 次の方策へ / モデルベースとの切り替え）"
         .into()
 }
 
@@ -231,6 +238,9 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         wave: false,
         wave_at: None,
         switch_at: Vec::new(),
+        mbc: None,
+        mbc_no_wbc: false,
+        mbc_at: Vec::new(),
         tilt_max: None,
         tilt: [0.0; 2],
         push_hand: None,
@@ -314,6 +324,17 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                 }
                 out.lean = Some(d);
             }
+            "--mbc" => {
+                use misa_runner::misa_core::GaitSelect;
+                out.mbc = Some(match val(&mut it, "--mbc")? {
+                    "walk" => GaitSelect::Walk,
+                    "trot" => GaitSelect::Trot,
+                    "crawl" => GaitSelect::Crawl,
+                    o => return Err(format!("--mbc は walk / trot / crawl（{o}）")),
+                });
+            }
+            "--mbc-no-wbc" => out.mbc_no_wbc = true,
+            "--mbc-at" => out.mbc_at.push(num(&mut it, "--mbc-at")?),
             "--also" => out.also.push(val(&mut it, "--also")?.to_string()),
             "--wave" => out.wave = true,
             "--wave-at" => out.wave_at = Some(num(&mut it, "--wave-at")?),
@@ -373,11 +394,14 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
     if (out.tilt_max.is_some() || out.tilt != [0.0; 2]) && out.contract != Contract::Nrl {
         return Err("--tilt-max / --roll / --pitch は --contract nrl だけです".into());
     }
-    if (out.wave || out.wave_at.is_some() || !out.also.is_empty()) && (out.contract != Contract::Nrl || out.mirror || out.hold) {
-        return Err("--also / --wave は --contract nrl だけで、--mirror・--hold とは使えません".into());
+    if (out.wave || out.mbc.is_some() || out.wave_at.is_some() || !out.also.is_empty()) && (out.contract != Contract::Nrl || out.mirror || out.hold) {
+        return Err("--also / --wave / --mbc は --contract nrl だけで、--mirror・--hold とは使えません".into());
     }
-    if (out.wave_at.is_some() || !out.switch_at.is_empty()) && !out.sim {
-        return Err("--wave-at・--switch-at は --sim だけです".into());
+    if (out.wave_at.is_some() || !out.switch_at.is_empty() || !out.mbc_at.is_empty()) && !out.sim {
+        return Err("--wave-at・--switch-at・--mbc-at は --sim だけです".into());
+    }
+    if (out.mbc_no_wbc || !out.mbc_at.is_empty()) && out.mbc.is_none() {
+        return Err("--mbc-no-wbc・--mbc-at は --mbc と使います".into());
     }
     if out.tilt_max.is_some() && !out.gamepad {
         return Err("--tilt-max は --gamepad で使います".into());
@@ -832,7 +856,22 @@ pub(crate) fn load_modes(a: &Args, ctl: &Controller) -> Result<crate::modes::Mod
     for (i, o) in others.iter().enumerate() {
         eprintln!("policy: 切り替え先 {} = {}\r", i + 1, o.c.run);
     }
-    crate::modes::Modes::new(ctl, others, a.wave || a.wave_at.is_some())
+    let walker = match a.mbc {
+        Some(gait) => {
+            let cfg = crate::walker::WalkerCfg {
+                robot: a.robot.clone(),
+                misa: a.misa.clone().unwrap_or_else(|| "sim/tests/fixtures/namiashi/namiashi_lw1.misa".into()),
+                gait,
+                wbc: !a.mbc_no_wbc,
+                // 実機のゲインは prepare の書いた値で、ここからは見えない。高い方（--fast の約 32）に合わせておく
+                kp: a.kp.max(32.0),
+                max: [0.3, 0.08, 0.6],
+            };
+            Some(crate::walker::Walker::new(cfg, &ctl.default_pose_isaac())?)
+        }
+        None => None,
+    };
+    Ok(crate::modes::Modes::new(ctl, others, a.wave || a.wave_at.is_some())?.with_walker(walker))
 }
 
 pub(crate) fn load_controller(a: &Args) -> Result<Controller, String> {
@@ -1226,7 +1265,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             cmd_user[1] = vy_now;
         }
         still = if cmd_user == [0.0; 3] { still.saturating_add(1) } else { 0 };
-        if modes.waving() {
+        if modes.wants_stop() {
             cmd_user = [0.0; 3];
         }
         let mut cmd_now = match servo.as_mut() {
@@ -1234,7 +1273,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             None => cmd_user,
         };
         if let (Some(y), Ok((inp, _))) = (yielder.as_mut(), obs_input(&obs)) {
-            if let Some(c) = yield_cmd(y, &mut ctl, &inp, ending || cmd_user != [0.0; 3] || modes.waving(), &mut yield_h) {
+            if let Some(c) = yield_cmd(y, &mut ctl, &inp, ending || cmd_user != [0.0; 3] || modes.model_based(), &mut yield_h) {
                 cmd_now = c;
                 still = 0;
             }
@@ -1256,8 +1295,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 if invalid {
                     faults += 1;
                 } else if !a.hold {
-                    let req = if ending { Default::default() } else { op.as_ref().map_or(Default::default(), Operator::request) };
-                    if let Some(q) = modes.step(&mut ctl, &mut smooth, &inp, req, cmd_now == [0.0; 3], tilt, CONTROL_DT) {
+                    let req = if ending { crate::modes::Request { walker: modes.walking(), ..Default::default() } } else { op.as_ref().map_or(Default::default(), Operator::request) };
+                    if let Some(q) = modes.step(&mut ctl, &mut smooth, &inp, &obs, crate::modes::Step { req, cmd: cmd_now, tilt, dt: CONTROL_DT }) {
                         (held, faults, still) = (q, 0, 0);
                     } else {
                       match ctl.tick(&inp, cmd_now) {

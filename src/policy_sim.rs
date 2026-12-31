@@ -237,7 +237,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
             vy_now = crate::policy::slew(vy_now, cmd_user[1], rate, CONTROL_DT);
             cmd_user[1] = vy_now;
         }
-        if modes.waving() {
+        if modes.wants_stop() {
             cmd_user = [0.0; 3];
         }
         let mut cmd_now = match servo.as_mut() {
@@ -249,7 +249,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
             *q += b;
         }
         if let Some(y) = yielder.as_mut() {
-            if let Some(c) = crate::policy::yield_cmd(y, &mut ctl, &inp, cmd_user != [0.0; 3] || modes.waving(), &mut yield_h) {
+            if let Some(c) = crate::policy::yield_cmd(y, &mut ctl, &inp, cmd_user != [0.0; 3] || modes.model_based(), &mut yield_h) {
                 cmd_now = c;
             }
         }
@@ -270,8 +270,9 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         let mut req = op.as_ref().map_or(Default::default(), |o| o.request());
         let due = |s: f64| (t - s).abs() < CONTROL_DT / 2.0;
         req.wave |= a.wave_at.is_some_and(due);
+        req.walker |= a.mbc_at.iter().copied().any(due);
         req.next_policy |= a.switch_at.iter().copied().any(due);
-        if let Some(q) = (!a.hold).then(|| modes.step(&mut ctl, &mut smooth, &inp, req, cmd_now == [0.0; 3], tilt, CONTROL_DT)).flatten() {
+        if let Some(q) = (!a.hold).then(|| modes.step(&mut ctl, &mut smooth, &inp, &obs, crate::modes::Step { req, cmd: cmd_now, tilt, dt: CONTROL_DT })).flatten() {
             held = q;
         } else if !a.hold {
             match ctl.tick(&inp, cmd_now) {

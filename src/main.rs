@@ -27,6 +27,7 @@
 
 mod gamepad;
 mod modes;
+mod walker;
 mod nrl;
 mod operator;
 mod policy;

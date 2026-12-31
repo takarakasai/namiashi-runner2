@@ -6,7 +6,9 @@
 
 use crate::nrl::{to_tilted, NrlController};
 use crate::policy::{Controller, Smoother};
+use crate::walker::Walker;
 use crate::yield_push::{foot, leg_ik};
+use misa_runner::misa_core::Observation;
 use misa_policy_runner::namiashi::NamiashiObsInput;
 
 /// 胴体を寄せる量 [m]（後ろ、横、下）と、胸を上げる角度 [rad]（前下がりが正）。
@@ -88,6 +90,8 @@ impl Waver {
 pub(crate) struct Request {
     pub wave: bool,
     pub next_policy: bool,
+    /// 方策 ↔ モデルベースの歩行。
+    pub walker: bool,
 }
 
 /// いまの動かし方と、切り替え先の方策。
@@ -99,7 +103,46 @@ pub(crate) struct Modes {
     wave_on: bool,
     waver: Option<Waver>,
     still: u32,
+    walker: Option<Walker>,
+    walk: Walk,
+    /// 乗り換える前の目標角。
+    from: [f64; 12],
+    /// 計算が遅かった回数（続けて）と、いちばん長かった計算 [s]。
+    slow: u32,
+    longest: f64,
 }
+
+/// 1 tick の入力。
+pub(crate) struct Step {
+    pub req: Request,
+    /// 速度の指令と、実測の傾き [rad]。
+    pub cmd: [f64; 3],
+    pub tilt: f64,
+    pub dt: f64,
+}
+
+/// モデルベースの歩行との行き来。止まってから替えるので、頼まれた側へ移るまで指令を 0 にする。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Walk {
+    #[default]
+    Off,
+    /// 方策を止めている。残り時間 [s]
+    Entering(f64),
+    /// モデルベースで動いている。入ってからの時間 [s]
+    On(f64),
+    /// モデルベースを止めている。残り時間 [s]
+    Leaving(f64),
+}
+
+/// 止まるのを待つ上限 [s]。
+const STOP_WAIT_S: f64 = 4.0;
+/// これより傾いたら、モデルベースの歩行をやめて方策に立て直させる [rad]。
+///
+/// 普段の歩きは 8° 以下。遅らせると、歩いているときに横から押されて倒れる（sim で 20° だと 192 回中 13 回、10° で 0 回）。
+const WALK_ABORT_RAD: f64 = 10.0_f64.to_radians();
+/// 計算がこの時間 [s] を続けて [`SLOW_TICKS`] 回超えたら、制御周期（20 ms）に間に合わないので方策へ戻す。
+const SLOW_S: f64 = 0.015;
+const SLOW_TICKS: u32 = 5;
 
 impl Modes {
     /// `others` は `ctl` と観測・動作の並びが同じ方策だけ。
@@ -118,22 +161,111 @@ impl Modes {
 
     /// 記録用: 使っている方策の番号（`--model` = 0、`--also` = 1..）、手を振っている間は −1。
     pub(crate) fn code(&self) -> i32 {
-        if self.waving() { -1 } else { self.current as i32 }
+        match self.walk {
+            Walk::On(_) | Walk::Leaving(_) => -2,
+            _ if self.waving() => -1,
+            _ => self.current as i32,
+        }
     }
 
-    /// 1 tick。`Some` はモデルベース側の目標角（方策は回さない）。`idle` は進む指令が無いとき、`tilt` は実測の傾き [rad]。
+    pub(crate) fn with_walker(mut self, w: Option<Walker>) -> Self {
+        self.walker = w;
+        self
+    }
+
+    /// 速度の指令を 0 にしておく間（手を振っている、止まってから切り替える途中）。
+    pub(crate) fn wants_stop(&self) -> bool {
+        self.waving() || matches!(self.walk, Walk::Entering(_) | Walk::Leaving(_))
+    }
+
+    /// モデルベースで歩いている（終わるときは、まず方策へ戻す）。
+    pub(crate) fn walking(&self) -> bool {
+        matches!(self.walk, Walk::On(_))
+    }
+
+    /// モデルベース側が動かしている（方策の逃げる動作などは働かせない）。
+    pub(crate) fn model_based(&self) -> bool {
+        self.code() < 0
+    }
+
+    /// モデルベースの歩行の 1 tick。`None` は方策が動かす番。
+    fn step_walk(&mut self, c: &mut NrlController, smooth: &mut Smoother, inp: &NamiashiObsInput, obs: &Observation, s: Step) -> Option<[f64; 12]> {
+        let w = self.walker.as_mut()?;
+        if s.req.walker && self.waver.is_none() {
+            self.walk = match self.walk {
+                Walk::Off => Walk::Entering(STOP_WAIT_S),
+                Walk::On(_) => Walk::Leaving(STOP_WAIT_S),
+                k => k,
+            };
+        }
+        match self.walk {
+            Walk::Off => return None,
+            Walk::Entering(left) => {
+                if self.still < STILL_TICKS / 2 || s.tilt > WALK_ABORT_RAD {
+                    self.walk = if left > 0.0 { Walk::Entering(left - s.dt) } else { Walk::Off };
+                    if left <= 0.0 {
+                        eprintln!("\r\npolicy: 標準の高さで水平に止まれないので、モデルベースへ切り替えません\r");
+                    }
+                    return None;
+                }
+                eprintln!("\r\npolicy: モデルベースの歩行へ切り替えました\r");
+                (self.from, self.slow, self.longest) = (smooth.now(), 0, 0.0);
+                self.walk = Walk::On(0.0);
+            }
+            Walk::On(_) | Walk::Leaving(_) if s.tilt > WALK_ABORT_RAD => {
+                eprintln!("\r\npolicy: {:.0}° 傾いたので、方策へ戻します\r", s.tilt.to_degrees());
+                (self.walk, self.still) = (Walk::Off, 0);
+                return None;
+            }
+            Walk::Leaving(left) if w.at_rest() || left <= 0.0 => {
+                eprintln!("\r\npolicy: 方策へ戻しました（モデルベースの計算は最大 {:.1} ms）\r", self.longest * 1e3);
+                (self.walk, self.still) = (Walk::Off, 0);
+                return None;
+            }
+            Walk::Leaving(left) => self.walk = Walk::Leaving(left - s.dt),
+            Walk::On(_) => {}
+        }
+        let t0 = std::time::Instant::now();
+        let mut q = w.step(obs, s.cmd, s.dt);
+        let took = t0.elapsed().as_secs_f64();
+        self.longest = self.longest.max(took);
+        self.slow = if took > SLOW_S { self.slow + 1 } else { 0 };
+        let bad = q.iter().any(|x| !x.is_finite());
+        if self.slow >= SLOW_TICKS || bad {
+            let why = if bad { "目標角が求まらない".into() } else { format!("計算が間に合わない（{:.0} ms）", took * 1e3) };
+            eprintln!("\r\npolicy: モデルベースの歩行は{why}ので、方策へ戻します\r");
+            (self.walk, self.still) = (Walk::Off, 0);
+            return None;
+        }
+        if let Walk::On(t) = &mut self.walk {
+            *t += s.dt;
+            let k = ease(*t, 0.0, BLEND_S);
+            q = std::array::from_fn(|i| self.from[i] + k * (q[i] - self.from[i]));
+        }
+        c.observe(inp, q);
+        smooth.set(q);
+        Some(q)
+    }
+
+    /// 1 tick。`Some` はモデルベース側の目標角（方策は回さない）。
     pub(crate) fn step(
         &mut self,
         ctl: &mut Controller,
         smooth: &mut Smoother,
         inp: &NamiashiObsInput,
-        req: Request,
-        idle: bool,
-        tilt: f64,
-        dt: f64,
+        obs: &Observation,
+        s: Step,
     ) -> Option<[f64; 12]> {
         let Controller::Nrl(c) = ctl else { return None };
+        let Step { req, tilt, dt, .. } = s;
+        let idle = s.cmd == [0.0; 3];
         self.still = if idle && c.at_rest() { self.still.saturating_add(1) } else { 0 };
+        if req.walker && self.walker.is_none() {
+            eprintln!("\r\npolicy: モデルベースの歩行は用意していません（--mbc で足す）\r");
+        }
+        if let Some(q) = self.step_walk(c, smooth, inp, obs, s) {
+            return Some(q);
+        }
         if req.next_policy && self.waver.is_none() {
             if let Some((i, mut n)) = self.others.pop_front() {
                 n.take_over(c);
@@ -144,7 +276,7 @@ impl Modes {
                 eprintln!("\r\npolicy: 切り替え先の方策がありません（--also で足す）\r");
             }
         }
-        if req.wave && self.wave_on && self.waver.is_none() {
+        if req.wave && self.wave_on && self.waver.is_none() && self.walk == Walk::Off {
             if self.still >= STILL_TICKS && tilt < ABORT_RAD {
                 eprintln!("\r\npolicy: 手を振ります（終わるまでスティックは効きません。脱力は効きます）\r");
                 self.waver = Some(Waver::new(&c.default_pose_isaac(), smooth.now()));
@@ -207,6 +339,10 @@ mod tests {
         assert!(last.iter().zip(stand).all(|(a, b)| (a - b).abs() < 1e-3), "{last:?}");
     }
 
+    fn step(req: Request, idle: bool, tilt: f64) -> Step {
+        Step { req, cmd: [if idle { 0.0 } else { 0.2 }, 0.0, 0.0], tilt, dt: 0.02 }
+    }
+
     #[test]
     fn requests_need_a_still_level_stance_and_keep_the_state() {
         let mut ctl = Controller::Nrl(load());
@@ -214,32 +350,52 @@ mod tests {
         let q0 = load().default_pose_isaac();
         let inp = NamiashiObsInput { gyro_rad_s: [0.0; 3], gravity_b: [0.0, 0.0, -1.0], joint_q_isaac: q0, joint_dq_isaac: [0.0; 12] };
         let mut s = Smoother::new(1.0, q0);
+        let obs = Observation::empty(13, 4);
         let wave = Request { wave: true, ..Default::default() };
         let next = Request { next_policy: true, ..Default::default() };
-        assert!(m.step(&mut ctl, &mut s, &inp, wave, true, 0.0, 0.02).is_none(), "止まってすぐは始めない");
+        assert!(m.step(&mut ctl, &mut s, &inp, &obs, step(wave, true, 0.0)).is_none(), "止まってすぐは始めない");
         for _ in 0..STILL_TICKS {
-            m.step(&mut ctl, &mut s, &inp, Request::default(), true, 0.0, 0.02);
+            m.step(&mut ctl, &mut s, &inp, &obs, step(Request::default(), true, 0.0));
         }
-        assert!(m.step(&mut ctl, &mut s, &inp, wave, false, 0.0, 0.02).is_none(), "進んでいる間は始めない");
+        assert!(m.step(&mut ctl, &mut s, &inp, &obs, step(wave, false, 0.0)).is_none(), "進んでいる間は始めない");
         for _ in 0..STILL_TICKS {
-            m.step(&mut ctl, &mut s, &inp, Request::default(), true, 0.0, 0.02);
+            m.step(&mut ctl, &mut s, &inp, &obs, step(Request::default(), true, 0.0));
         }
-        assert!(m.step(&mut ctl, &mut s, &inp, wave, true, 0.0, 0.02).is_some());
+        assert!(m.step(&mut ctl, &mut s, &inp, &obs, step(wave, true, 0.0)).is_some());
         assert_eq!(m.code(), -1);
-        m.step(&mut ctl, &mut s, &inp, next, true, 0.0, 0.02);
+        m.step(&mut ctl, &mut s, &inp, &obs, step(next, true, 0.0));
         assert_eq!(m.current, 0, "振っている間は方策を替えない");
-        assert!(m.step(&mut ctl, &mut s, &inp, Request::default(), true, 0.5, 0.02).is_none(), "傾いたら方策へ戻す");
+        assert!(m.step(&mut ctl, &mut s, &inp, &obs, step(Request::default(), true, 0.5)).is_none(), "傾いたら方策へ戻す");
         assert_eq!(m.code(), 0);
+        // モデルベースの歩行へ: 止まるまで待ち、もう一度頼むと、止まってから方策へ戻る
+        let mut obs = obs;
+        obs.imu = Some(Default::default());
+        for i in 0..12 {
+            use misa_policy_runner::namiashi::misa_to_isaac;
+            obs.get_mut(misa_runner::misa_core::AxisId::new(i as u16)).unwrap().position_rad = q0[misa_to_isaac(i)];
+        }
+        let mut m = m.with_walker(Some(crate::walker::tests::load(misa_runner::misa_core::GaitSelect::Walk, &q0)));
+        let walk = Request { walker: true, ..Default::default() };
+        assert!(m.step(&mut ctl, &mut s, &inp, &obs, step(walk, false, 0.0)).is_none() && m.wants_stop());
+        for _ in 0..STILL_TICKS {
+            m.step(&mut ctl, &mut s, &inp, &obs, step(Request::default(), true, 0.0));
+        }
+        assert!(m.walking() && m.code() == -2 && !m.wants_stop());
+        m.step(&mut ctl, &mut s, &inp, &obs, step(walk, true, 0.0));
+        for _ in 0..STILL_TICKS {
+            m.step(&mut ctl, &mut s, &inp, &obs, step(Request::default(), true, 0.0));
+        }
+        assert_eq!((m.walking(), m.code()), (false, 0));
         // 替えても、指令・高さ・履歴は続きから
         let Controller::Nrl(c) = &mut ctl else { unreachable!() };
         for _ in 0..30 {
             c.tick(&inp, [0.2, 0.0, 0.0]).unwrap();
         }
         let (cmd, phase) = (c.ramped_cmd(), c.phase());
-        m.step(&mut ctl, &mut s, &inp, next, false, 0.0, 0.02);
+        m.step(&mut ctl, &mut s, &inp, &obs, step(next, false, 0.0));
         let Controller::Nrl(c) = &ctl else { unreachable!() };
         assert_eq!((m.code(), c.ramped_cmd(), c.phase()), (1, cmd, phase));
-        m.step(&mut ctl, &mut s, &inp, next, false, 0.0, 0.02);
+        m.step(&mut ctl, &mut s, &inp, &obs, step(next, false, 0.0));
         assert_eq!(m.code(), 0, "一周して戻る");
     }
 }
