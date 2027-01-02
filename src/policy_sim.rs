@@ -6,7 +6,7 @@
 //!
 //! Python の `sim2sim_namiashi_ref_mujoco.py` と同じ構造（物理 5 ms × 4 =
 //! 50 Hz 推論、ZOH、位置 PD kp25/kd0.5）だが、物理は articara の MJCF 出力
-//! （namiashi_meas.misa、実測質量）で、あちらの model.xml とは別実装。
+//! （namiashi_lw1.misa、LW1 脚の質量。旧脚は `--misa …/namiashi_meas.misa`）で、あちらの model.xml とは別実装。
 //!
 //! ```text
 //! export MUJOCO_DYNAMIC_LINK_DIR=$HOME/.mujoco/mujoco-3.8.0/lib
@@ -14,7 +14,7 @@
 //!     --keys --viz --viz-endpoint tcp/127.0.0.1:7447
 //! ```
 //!
-//! articara（`cargo run --release --features viz`、モデルに namiashi_meas.misa
+//! articara（`cargo run --release --features viz`、モデルに namiashi_lw1.misa
 //! を開く）の Live gait feed で同じエンドポイントを差すと、指令（planned、
 //! ゴースト）と MuJoCo の実測（measured）が重なって描かれる。
 
@@ -64,6 +64,7 @@ fn check_viz_port(endpoint: &str) -> Result<(), String> {
 
 pub(crate) fn run(a: &Args) -> Result<(), String> {
     let mut ctl = load_controller(a)?;
+    let mut modes = crate::policy::load_modes(a, &ctl)?;
     let stance = ctl.default_pose_isaac();
     let cfg = AppConfig::load(&a.robot)?;
     let layout = misa_runner::snapshot::axis_layout(&cfg)?;
@@ -72,7 +73,7 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     let misa_path = a
         .misa
         .clone()
-        .unwrap_or_else(|| "models/namiashi/namiashi_meas.misa".into());
+        .unwrap_or_else(|| "sim/tests/fixtures/namiashi/namiashi_lw1.misa".into());
 
     let mut home: Vec<(String, f64)> = Vec::with_capacity(n);
     for (i, ax) in axes.axes().iter().enumerate() {
@@ -85,7 +86,8 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         timestep_s: Some(PHYSICS_DT),
         actuator_kp: a.kp,
         actuator_kv: a.kv,
-        torque_scale: 1.0,
+        // misa の effort は連続定格なので、実機と同じ瞬時上限（2.5 N·m）まで上げる。
+        torque_scale: cfg.wbc.torque_scale,
         velocity_kv: 20.0,
         base_height_m: BASE_HEIGHT_M,
         home,
@@ -107,11 +109,12 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     let mut obs = Observation::empty(n, 4);
     let mut cmd = Command::idle(n);
     eprintln!(
-        "policy-sim: {misa_path}  kp={:.1} kv={:.2} 摩擦={:.2} 遅延={} サブステップ",
+        "policy-sim: {misa_path}  kp={:.1} kv={:.2} 摩擦={:.2} 遅延={} サブステップ トルク上限=定格×{:.2}",
         a.kp,
         a.kv,
         a.friction.unwrap_or(0.8),
-        a.delay_substeps
+        a.delay_substeps,
+        cfg.wbc.torque_scale
     );
 
     if a.viz {
@@ -210,6 +213,9 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         sv
     });
     let mut vy_now = 0.0;
+    let mut yielder = a.yield_push.filter(|_| !a.hold).map(crate::yield_push::Yielder::new);
+    let mut yield_h = (ctl.height(), ctl.tilt());
+    let mut hand: Option<([f64; 2], f64, f64)> = None; // 向き（世界）、始めの胴の位置と、1 tick 前の位置（向きの成分）
     eprintln!("policy-sim: RUNNING\r");
     while !quit.load(Ordering::Relaxed) {
         let t = k as f64 * CONTROL_DT;
@@ -223,15 +229,30 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
             Some(crate::operator::Action::Relax) => break, // --sbus は --sim で弾くので来ない
             None => *cmd_shared.lock().unwrap(),
         };
+        ctl.steer_tilt(op.as_ref().and_then(|o| o.tilt()), a.tilt_max);
+        if a.cmd_secs.is_some_and(|s| t >= s) {
+            cmd_user = [0.0; 3];
+        }
         if let Some(rate) = a.vy_rate {
             vy_now = crate::policy::slew(vy_now, cmd_user[1], rate, CONTROL_DT);
             cmd_user[1] = vy_now;
         }
-        let cmd_now = match servo.as_mut() {
+        if modes.wants_stop() {
+            cmd_user = [0.0; 3];
+        }
+        let mut cmd_now = match servo.as_mut() {
             Some(sv) => sv.apply(obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0), cmd_user, CONTROL_DT),
             None => cmd_user,
         };
-        let (inp, tilt) = obs_input(&obs)?;
+        let (mut inp, tilt) = obs_input(&obs)?;
+        for (q, b) in inp.joint_q_isaac.iter_mut().zip(&a.joint_bias) {
+            *q += b;
+        }
+        if let Some(y) = yielder.as_mut() {
+            if let Some(c) = crate::policy::yield_cmd(y, &mut ctl, &inp, cmd_user != [0.0; 3] || modes.model_based(), &mut yield_h) {
+                cmd_now = c;
+            }
+        }
         tilt_max = tilt_max.max(tilt);
         let base = plant.base_position().unwrap_or([0.0, 0.0, BASE_HEIGHT_M]);
         z_min = z_min.min(base[2]);
@@ -246,7 +267,14 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
             fell = Some(format!("t={t:.1}s 高さ {:.2} m / 傾き {:.0}°", base[2], tilt.to_degrees()));
             break;
         }
-        if !a.hold {
+        let mut req = op.as_ref().map_or(Default::default(), |o| o.request());
+        let due = |s: f64| (t - s).abs() < CONTROL_DT / 2.0;
+        req.wave |= a.wave_at.is_some_and(due);
+        req.walker |= a.mbc_at.iter().copied().any(due);
+        req.next_policy |= a.switch_at.iter().copied().any(due);
+        if let Some(q) = (!a.hold).then(|| modes.step(&mut ctl, &mut smooth, &inp, &obs, crate::modes::Step { req, cmd: cmd_now, tilt, dt: CONTROL_DT })).flatten() {
+            held = q;
+        } else if !a.hold {
             match ctl.tick(&inp, cmd_now) {
                 Ok(q) => held = smooth.step(q),
                 Err(e) => {
@@ -258,12 +286,26 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
         if let Some(r) = rec.as_mut() {
             let rpy = obs.imu.map(|i| i.rpy_rad).unwrap_or([0.0; 3]);
             let q_des = if a.hold { DEFAULT_ISAAC } else { held };
-            r.row(t, cmd_now, &q_des, &inp, rpy, &obs, ctl.height());
+            r.row(t, cmd_now, &q_des, &inp, rpy, &obs, ctl.height(), ctl.tilt(), modes.code());
         }
         ring.push_back(if a.hold { DEFAULT_ISAAC } else { held });
         let delayed = ring.pop_front().unwrap_or(DEFAULT_ISAAC);
-        write_leg_targets(&mut cmd, &delayed, a.kp, a.kv, 0.0);
+        let target = core::array::from_fn(|i| delayed[i] - a.joint_bias[i]);
+        write_leg_targets(&mut cmd, &target, a.kp, a.kv, 0.0);
         hold_arm(&mut cmd);
+        if let Some([deg, v, _, t0]) = a.push_hand.filter(|p| t >= p[3] && (t - p[3]) * p[1] < p[2]) {
+            // 一定の速さで動く手（ばね 400 N/m・減衰 15 N·s/m、押すだけ、最大 40 N）。逃げれば力は抜ける
+            let (u, x0, xp) = *hand.get_or_insert_with(|| {
+                let th = obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0) + deg.to_radians();
+                let u = [th.cos(), th.sin()];
+                let x = base[0] * u[0] + base[1] * u[1];
+                (u, x, x)
+            });
+            let x = base[0] * u[0] + base[1] * u[1];
+            hand = Some((u, x0, x));
+            let f = (400.0 * (v * (t - t0) - (x - x0)) + 15.0 * (v - (x - xp) / CONTROL_DT)).clamp(0.0, 40.0);
+            plant.push("trunk", [f * u[0], f * u[1], 0.0], CONTROL_DT);
+        }
         plant.exchange(&cmd, &mut obs)?;
         k += 1;
         if let Some(imu) = obs.imu {
@@ -330,6 +372,9 @@ pub(crate) fn run(a: &Args) -> Result<(), String> {
     );
     if let Some(sv) = &servo {
         eprintln!("policy-sim: 方位保持 KP {} KI {} — 平均 |補正| {:.3} rad/s", sv.kp, sv.ki, sv.mean_abs_corr());
+    }
+    if let Some(y) = &yielder {
+        eprintln!("policy-sim: 押されて逃げた回数 {}", y.count);
     }
     if let Some(f) = fell {
         eprintln!("policy-sim: 転倒 {f}");

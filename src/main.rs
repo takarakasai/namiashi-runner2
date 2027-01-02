@@ -26,6 +26,8 @@
 //! （別のバスに替える、など）hayaashi-runner の `KsmBridge` を手本に足す。
 
 mod gamepad;
+mod modes;
+mod walker;
 mod nrl;
 mod operator;
 mod policy;
@@ -34,6 +36,7 @@ mod policy_sim;
 mod prepare;
 mod soft_stop;
 mod telemetry;
+mod yield_push;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

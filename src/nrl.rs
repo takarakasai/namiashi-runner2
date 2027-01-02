@@ -212,6 +212,53 @@ impl NrlPolicy {
     }
 }
 
+/// `--lean`: 高さの指令がこれ以上なら前かがみなし、[`LEAN_FULL_H`] 以下で全部 [m]。間は直線。
+const LEAN_NONE_H: f64 = 0.20;
+const LEAN_FULL_H: f64 = 0.16;
+/// 前かがみの角度が変わる速さ [rad/s]。
+const LEAN_RATE: f64 = 10.0_f64.to_radians();
+/// `--lean` の上限 [°]。高さ 0.12 m で前の膝の目標が −2.6 rad になり、可動域（−2.705）に近い。
+pub(crate) const LEAN_MAX_DEG: f64 = 10.0;
+/// 胴体の傾きの指令の上限 [rad]。前（ピッチ正）だけ小さい: 標準の高さで 15° かがむと後ろ足が届かず、sim で押すと倒れた。
+pub(crate) const TILT_MAX_DEG: f64 = 15.0;
+const PITCH_FWD_MAX: f64 = 10.0_f64.to_radians();
+/// 傾きの指令が変わる速さ [rad/s]。
+const TILT_RATE: f64 = 20.0_f64.to_radians();
+
+/// 傾き（ロール、ピッチ）の胴体で測ったベクトルを、水平な胴体で測った値に直す。
+fn to_level([r, p]: [f64; 2], v: [f64; 3]) -> [f64; 3] {
+    let ((sr, cr), (sp, cp)) = (r.sin_cos(), p.sin_cos());
+    let (y, z) = (cr * v[1] - sr * v[2], sr * v[1] + cr * v[2]);
+    [cp * v[0] + sp * z, y, cp * z - sp * v[0]]
+}
+
+/// [`to_level`] の逆。
+pub(crate) fn to_tilted([r, p]: [f64; 2], v: [f64; 3]) -> [f64; 3] {
+    let ((sr, cr), (sp, cp)) = (r.sin_cos(), p.sin_cos());
+    let (x, z) = (cp * v[0] - sp * v[2], sp * v[0] + cp * v[2]);
+    [x, cr * v[1] + sr * z, cr * z - sr * v[1]]
+}
+
+/// 足先を床の同じ場所に置いたまま胴体を `tilt`（ロール、ピッチ）だけ傾けるときの、関節角のずれ（Isaac 型順）。
+/// `q0` は標準の立ち方、`drop` はそこから下げた高さ [m]。
+fn tilt_offset(q0: &[f64; 12], drop: f64, tilt: [f64; 2]) -> [f64; 12] {
+    let mut dq = [0.0; 12];
+    for leg in 0..4 {
+        let mut p = crate::yield_push::foot(q0, leg);
+        p[2] += drop;
+        let (a, b) = (crate::yield_push::leg_ik(p, leg), crate::yield_push::leg_ik(to_tilted(tilt, p), leg));
+        for j in 0..3 {
+            dq[4 * j + leg] = b[j] - a[j];
+        }
+    }
+    dq
+}
+
+/// 左右の鏡像（namiashi_rl の symmetry.py と同じ規則）。Isaac 型順は股 4・腿 4・膝 4、それぞれ FL FR RL RR。
+fn mirror_joints(q: &[f64; 12]) -> [f64; 12] {
+    std::array::from_fn(|i| if i < 4 { -q[i ^ 1] } else { q[i ^ 1] })
+}
+
 /// 観測の組み立て + 推論 + デコード。50 Hz で [`Self::tick`] を呼ぶ。
 pub(crate) struct NrlController {
     pub(crate) c: NrlContract,
@@ -226,6 +273,16 @@ pub(crate) struct NrlController {
     last_action: [f64; N_ACT],
     held: [f64; 12],
     t: f64,
+    /// 方策を左右入れ替えて回す（癖が方策のものか機体のものかを切り分ける試験用）。
+    pub(crate) mirror: bool,
+    /// 前後・横の指令の変化の速さを、学習の値より上げる [m/s²]（`--yield-push` で逃げるときだけ）。
+    pub(crate) lin_ramp: Option<f64>,
+    /// しゃがんだときの前かがみ [rad]（`--lean`）と、その今の値。
+    pub(crate) lean_max: f64,
+    lean: f64,
+    /// 胴体の傾き（ロール、ピッチ）[rad] の目標と、その今の値。
+    tilt_target: [f64; 2],
+    tilt: [f64; 2],
 }
 
 impl NrlController {
@@ -235,7 +292,7 @@ impl NrlController {
         let policy = NrlPolicy::load(model, c.n_in)?;
         let held = c.default_isaac();
         let h = c.height_cmd.as_ref().map_or(0.0, |h| h.stand);
-        Ok(Self { c, policy, cmd: [0.0; 3], phi: 0.0, h, h_target: h, hist: Vec::new(), last_action: [0.0; N_ACT], held, t: 0.0 })
+        Ok(Self { c, policy, cmd: [0.0; 3], phi: 0.0, h, h_target: h, hist: Vec::new(), last_action: [0.0; N_ACT], held, t: 0.0, mirror: false, lin_ramp: None, lean_max: 0.0, lean: 0.0, tilt_target: [0.0; 2], tilt: [0.0; 2] })
     }
 
     /// 高さの指令の目標 [m]（学習の範囲にクランプ）。高さ指令なしの方策では Err。
@@ -266,7 +323,27 @@ impl NrlController {
         self.hist.clear();
         self.last_action = [0.0; N_ACT];
         self.held = self.c.default_isaac();
+        self.lean = 0.0;
+        self.tilt = [0.0; 2];
         self.t = 0.0;
+    }
+
+    /// 胴体の傾きの目標（ロール = 右が下がる向き、ピッチ = 前が下がる向き）[rad]。範囲にクランプする。
+    pub(crate) fn set_tilt_target(&mut self, [r, p]: [f64; 2]) {
+        let m = TILT_MAX_DEG.to_radians();
+        let ok = |x: f64| if x.is_finite() { x } else { 0.0 };
+        self.tilt_target = [ok(r).clamp(-m, m), ok(p).clamp(-m, PITCH_FWD_MAX)];
+    }
+
+    /// 今の胴体の傾きの指令（ロール、ピッチ）[rad]。`--lean` の分も入る。
+    pub(crate) fn tilt(&self) -> [f64; 2] {
+        [self.tilt[0], (self.tilt[1] + self.lean).min(PITCH_FWD_MAX)]
+    }
+
+    /// 今の前かがみ [rad]。
+    #[cfg(test)]
+    fn lean(&self) -> f64 {
+        self.lean
     }
 
     pub(crate) fn hold(&self) -> [f64; 12] {
@@ -282,45 +359,64 @@ impl NrlController {
     }
 
     pub(crate) fn ramped_cmd(&self) -> [f64; 3] {
-        self.cmd
+        if self.mirror { [self.cmd[0], -self.cmd[1], -self.cmd[2]] } else { self.cmd }
     }
 
     /// 1 tick。`cmd_target` は学習の範囲にクランプしてからランプする。返り値は q_des（Isaac 型順）。
+    /// 胴体を傾けるとき（`lean_max`・傾きの目標）は、方策には水平に立っているように見せて、目標角のほうへ傾きの分を足す。
+    /// 方策は傾けることを学習していない（前かがみを学習させても、指令の半分しか傾かなかった）。
     pub(crate) fn tick(&mut self, inp: &NamiashiObsInput, cmd_target: [f64; 3]) -> Result<[f64; 12], String> {
+        for (t, g) in self.tilt.iter_mut().zip(self.tilt_target) {
+            *t += (g - *t).clamp(-TILT_RATE * self.c.dt, TILT_RATE * self.c.dt);
+        }
+        if self.lean_max == 0.0 && self.tilt == [0.0; 2] {
+            return self.tick_mirror(inp, cmd_target);
+        }
+        let want = self.lean_max * ((LEAN_NONE_H - self.h) / (LEAN_NONE_H - LEAN_FULL_H)).clamp(0.0, 1.0);
+        let lim = LEAN_RATE * self.c.dt;
+        self.lean += (want - self.lean).clamp(-lim, lim);
+        let tilt = self.tilt();
+        let drop = self.c.height_cmd.as_ref().map_or(0.0, |hc| hc.stand - self.h);
+        let dq = tilt_offset(&self.c.default_isaac(), drop, tilt);
+        let level = NamiashiObsInput {
+            gyro_rad_s: to_level(tilt, inp.gyro_rad_s),
+            gravity_b: to_level(tilt, inp.gravity_b),
+            joint_q_isaac: std::array::from_fn(|i| inp.joint_q_isaac[i] - dq[i]),
+            joint_dq_isaac: inp.joint_dq_isaac,
+        };
+        let q = self.tick_mirror(&level, cmd_target)?;
+        self.held = std::array::from_fn(|i| q[i] + dq[i]);
+        Ok(self.held)
+    }
+
+    /// `mirror` なら、鏡に映した世界で方策を回して、出てきた目標角を元へ戻す。
+    fn tick_mirror(&mut self, inp: &NamiashiObsInput, cmd_target: [f64; 3]) -> Result<[f64; 12], String> {
+        if !self.mirror {
+            return self.tick_plain(inp, cmd_target);
+        }
+        let m = NamiashiObsInput {
+            gyro_rad_s: [-inp.gyro_rad_s[0], inp.gyro_rad_s[1], -inp.gyro_rad_s[2]],
+            gravity_b: [inp.gravity_b[0], -inp.gravity_b[1], inp.gravity_b[2]],
+            joint_q_isaac: mirror_joints(&inp.joint_q_isaac),
+            joint_dq_isaac: mirror_joints(&inp.joint_dq_isaac),
+        };
+        let q = mirror_joints(&self.tick_plain(&m, [cmd_target[0], -cmd_target[1], -cmd_target[2]])?);
+        self.held = q;
+        Ok(q)
+    }
+
+    fn tick_plain(&mut self, inp: &NamiashiObsInput, cmd_target: [f64; 3]) -> Result<[f64; 12], String> {
         let target = self.c.clamp_cmd(cmd_target);
-        for k in 0..3 {
-            let lim = self.c.cmd_ramp[k] * self.c.dt;
-            self.cmd[k] += (target[k] - self.cmd[k]).clamp(-lim, lim);
-        }
-        let mut f = vec![0.0f32; self.c.frame];
-        for k in 0..3 {
-            f[k] = self.cmd[k] as f32;
-        }
-        // 高さ指令つきは指令の直後に h、残りは 1 つずれる
-        let o = if let Some(hc) = &self.c.height_cmd {
+        if let Some(hc) = &self.c.height_cmd {
             let lim = hc.ramp_m_per_s * self.c.dt;
             self.h += (self.h_target - self.h).clamp(-lim, lim);
-            f[3] = self.h as f32;
-            4
-        } else {
-            3
-        };
+        }
         for k in 0..3 {
-            f[o + k] = inp.gyro_rad_s[k] as f32;
-            f[o + 3 + k] = inp.gravity_b[k] as f32;
+            let ramp = self.lin_ramp.filter(|_| k < 2).unwrap_or(self.c.cmd_ramp[k]);
+            let lim = ramp * self.c.dt;
+            self.cmd[k] += (target[k] - self.cmd[k]).clamp(-lim, lim);
         }
-        for (i, &k) in self.c.policy_to_isaac.iter().enumerate() {
-            f[o + 6 + i] = (inp.joint_q_isaac[k] - self.c.default_q[i]) as f32;
-            f[o + 18 + i] = inp.joint_dq_isaac[k] as f32;
-            f[o + 30 + i] = self.last_action[i] as f32;
-        }
-        let first = self.hist.is_empty();
-        if first {
-            self.hist = vec![f; self.c.n_hist];
-        } else {
-            self.hist.remove(0);
-            self.hist.push(f);
-        }
+        let first = self.push_frame(inp);
         let mut obs: Vec<f32> = Vec::with_capacity(self.c.n_in);
         for h in &self.hist {
             obs.extend_from_slice(h);
@@ -345,6 +441,71 @@ impl NrlController {
         self.held = q;
         self.t += self.c.dt;
         Ok(q)
+    }
+
+    /// 方策を回さずに、観測の履歴だけ進める。`q_des` は代わりに出している目標角（Isaac 型順）で、方策には自分の前回の動作に見せる。
+    pub(crate) fn observe(&mut self, inp: &NamiashiObsInput, q_des: [f64; 12]) {
+        self.push_frame(inp);
+        for (i, &k) in self.c.policy_to_isaac.iter().enumerate() {
+            self.last_action[i] = (q_des[k] - self.c.default_q[i]) / self.c.action_scale;
+        }
+        self.held = q_des;
+        self.t += self.c.dt;
+    }
+
+    /// 指令 0・標準の高さ・傾きなしで落ち着いている。
+    pub(crate) fn at_rest(&self) -> bool {
+        self.cmd == [0.0; 3] && self.tilt() == [0.0; 2] && !self.mirror && self.c.height_cmd.as_ref().is_none_or(|h| (self.h - h.stand).abs() < 1e-3)
+    }
+
+    /// 動かしたまま切り替えられるか（観測と動作の並びが同じか）。
+    pub(crate) fn compatible(&self, o: &Self) -> Result<(), String> {
+        let (a, b) = (&self.c, &o.c);
+        let same = (a.n_in, a.n_hist, a.frame, a.has_height()) == (b.n_in, b.n_hist, b.frame, b.has_height())
+            && a.policy_to_isaac == b.policy_to_isaac
+            && a.default_q == b.default_q
+            && a.action_scale == b.action_scale;
+        if same { Ok(()) } else { Err(format!("--also: {} は {} と観測か動作の形が違うので、切り替えられません", b.run, a.run)) }
+    }
+
+    /// `from` の続きから動かす（指令・高さ・傾き・位相・観測の履歴・前回の動作を引き継ぐ）。
+    pub(crate) fn take_over(&mut self, from: &Self) {
+        (self.cmd, self.phi, self.h, self.h_target) = (from.cmd, from.phi, from.h, from.h_target);
+        (self.hist, self.last_action, self.held, self.t) = (from.hist.clone(), from.last_action, from.held, from.t);
+        (self.mirror, self.lin_ramp, self.lean_max, self.lean) = (from.mirror, from.lin_ramp, from.lean_max, from.lean);
+        (self.tilt_target, self.tilt) = (from.tilt_target, from.tilt);
+    }
+
+    /// 今の指令と観測で 1 フレーム作り、履歴に足す。最初のフレームなら true（履歴を全部それで埋める）。
+    fn push_frame(&mut self, inp: &NamiashiObsInput) -> bool {
+        let mut f = vec![0.0f32; self.c.frame];
+        for k in 0..3 {
+            f[k] = self.cmd[k] as f32;
+        }
+        // 高さ指令つきは指令の直後に h、残りは 1 つずれる
+        let o = if self.c.has_height() {
+            f[3] = self.h as f32;
+            4
+        } else {
+            3
+        };
+        for k in 0..3 {
+            f[o + k] = inp.gyro_rad_s[k] as f32;
+            f[o + 3 + k] = inp.gravity_b[k] as f32;
+        }
+        for (i, &k) in self.c.policy_to_isaac.iter().enumerate() {
+            f[o + 6 + i] = (inp.joint_q_isaac[k] - self.c.default_q[i]) as f32;
+            f[o + 18 + i] = inp.joint_dq_isaac[k] as f32;
+            f[o + 30 + i] = self.last_action[i] as f32;
+        }
+        let first = self.hist.is_empty();
+        if first {
+            self.hist = vec![f; self.c.n_hist];
+        } else {
+            self.hist.remove(0);
+            self.hist.push(f);
+        }
+        first
     }
 }
 
@@ -424,6 +585,133 @@ mod tests {
             }
         }
         assert!(worst < 1e-4, "最大のずれ {worst:e} rad");
+    }
+
+    /// 鏡に映した記録を `mirror` で回すと、鏡に映した q_des が出る（並び・符号の一致）。
+    #[test]
+    fn mirror_reproduces_the_mirrored_golden() {
+        let mut ctl = NrlController::load(&format!("{DIR}/t45_model_1499.onnx")).expect("load");
+        ctl.mirror = true;
+        let g: Golden = serde_json::from_str(&std::fs::read_to_string(format!("{DIR}/t45_golden.json")).unwrap()).unwrap();
+        for (n, t) in g.ticks.iter().enumerate() {
+            ctl.set_height_target(t.h_target.unwrap()).unwrap();
+            let inp = NamiashiObsInput {
+                gyro_rad_s: [-t.gyro[0], t.gyro[1], -t.gyro[2]],
+                gravity_b: [t.gravity[0], -t.gravity[1], t.gravity[2]],
+                joint_q_isaac: mirror_joints(&t.q_isaac),
+                joint_dq_isaac: mirror_joints(&t.dq_isaac),
+            };
+            let c = t.cmd_target;
+            let q = ctl.tick(&inp, [c[0], -c[1], -c[2]]).unwrap();
+            let want = mirror_joints(&t.q_des_isaac);
+            for k in 0..12 {
+                assert!((q[k] - want[k]).abs() < 1e-4, "tick {n} 関節 {k}: {} vs {}", q[k], want[k]);
+            }
+            assert_eq!(ctl.hold(), q);
+        }
+    }
+
+    /// 前かがみの差を足すと、傾いた胴体でも 4 つの足先が同じ高さで、股の真下に残る。
+    /// 傾けても足先は床の同じ場所に残り、IMU の値は方策には水平に見える。
+    #[test]
+    fn tilt_offset_keeps_the_feet_in_place() {
+        let q0 = NrlController::load(&format!("{DIR}/t45_model_1499.onnx")).expect("load").default_pose_isaac();
+        for drop in [0.0, 0.045, 0.085] {
+            for deg in [[15.0, 0.0], [-15.0, 0.0], [0.0, 10.0], [0.0, -15.0], [10.0, -10.0]] {
+                let tilt = deg.map(f64::to_radians);
+                let level = tilt_offset(&q0, drop, [0.0; 2]);
+                assert!(level.iter().all(|x| x.abs() < 1e-12), "{level:?}");
+                let dq = tilt_offset(&q0, drop, tilt);
+                for leg in 0..4 {
+                    let mut want = crate::yield_push::foot(&q0, leg);
+                    want[2] += drop;
+                    let a = crate::yield_push::leg_ik(want, leg);
+                    let q: [f64; 12] = std::array::from_fn(|i| if i % 4 == leg { a[i / 4] + dq[i] } else { 0.0 });
+                    let got = to_level(tilt, crate::yield_push::foot(&q, leg));
+                    for k in 0..3 {
+                        assert!((got[k] - want[k]).abs() < 1e-9, "{deg:?}° 脚 {leg}: {got:?} vs {want:?}");
+                    }
+                }
+                let g = to_level(tilt, to_tilted(tilt, [0.0, 0.0, -1.0]));
+                assert!(g[0].abs() < 1e-12 && g[1].abs() < 1e-12 && (g[2] + 1.0).abs() < 1e-12, "{g:?}");
+            }
+        }
+        // 向き: ロール正 = 右が下がる → 右の脚が縮む（膝が深い）、ピッチ正 = 前が下がる → 前の脚が縮む
+        let r = tilt_offset(&q0, 0.0, [0.1, 0.0]);
+        assert!(r[9] < -0.02 && r[8] > 0.02, "{r:?}");
+        let p = tilt_offset(&q0, 0.0, [0.0, 0.1]);
+        assert!(p[8] < -0.05 && p[10] > 0.05, "{p:?}");
+    }
+
+    /// 傾きの目標は範囲に収まり、決めた速さで動き、方策の出力はずらした分しか変わらない。
+    #[test]
+    fn tilt_ramps_and_only_shifts_the_targets() {
+        let load = || NrlController::load(&format!("{DIR}/t45_model_1499.onnx")).expect("load");
+        let (mut a, mut b) = (load(), load());
+        let q0 = a.default_pose_isaac();
+        a.set_tilt_target([-1.0, 1.0]);
+        assert_eq!(a.tilt_target, [-15.0_f64.to_radians(), PITCH_FWD_MAX]);
+        a.set_tilt_target([f64::NAN, -1.0]);
+        assert_eq!(a.tilt_target, [0.0, -15.0_f64.to_radians()]);
+        for goal in [[10.0, -12.0], [0.0, 0.0]] {
+            let goal: [f64; 2] = goal.map(f64::to_radians);
+            a.set_tilt_target(goal);
+            for _ in 0..60 {
+                let lim = TILT_RATE * a.c.dt;
+                let next: [f64; 2] = std::array::from_fn(|i| a.tilt[i] + (goal[i] - a.tilt[i]).clamp(-lim, lim));
+                let dq = tilt_offset(&q0, 0.0, next);
+                let level = NamiashiObsInput { gyro_rad_s: [0.1, -0.2, 0.3], gravity_b: [0.0, 0.0, -1.0], joint_q_isaac: q0, joint_dq_isaac: [0.0; 12] };
+                let tilted = NamiashiObsInput {
+                    gyro_rad_s: to_tilted(next, level.gyro_rad_s),
+                    gravity_b: to_tilted(next, level.gravity_b),
+                    joint_q_isaac: std::array::from_fn(|i| q0[i] + dq[i]),
+                    ..level
+                };
+                let (qa, qb) = (a.tick(&tilted, [0.0; 3]).unwrap(), b.tick(&level, [0.0; 3]).unwrap());
+                assert_eq!(a.tilt(), next);
+                for i in 0..12 {
+                    assert!((qa[i] - qb[i] - dq[i]).abs() < 1e-3, "関節 {i}: {} vs {} + {}", qa[i], qb[i], dq[i]);
+                }
+            }
+            assert!(a.tilt().iter().zip(goal).all(|(x, g)| (x - g).abs() < 1e-9), "{:?}", a.tilt());
+        }
+    }
+
+    /// 前かがみは、しゃがんだときだけ、決めた速さで入って、立てば戻る。方策の出力はずらした分しか変わらない。
+    #[test]
+    fn lean_follows_the_height() {
+        let load = || NrlController::load(&format!("{DIR}/t45_model_1499.onnx")).expect("load");
+        let (mut a, mut b) = (load(), load());
+        a.lean_max = 8.0_f64.to_radians();
+        let q0 = a.default_pose_isaac();
+        let mut last = 0.0;
+        for (h, want) in [(0.245, 0.0), (0.16, 8.0), (0.18, 4.0), (0.20, 0.0)] {
+            a.set_height_target(h).unwrap();
+            b.set_height_target(h).unwrap();
+            for _ in 0..150 {
+                // a には、b と同じ関節と姿勢を、次の tick の前かがみの分だけずらして見せる
+                let mut probe = a.lean;
+                let w = a.lean_max * ((LEAN_NONE_H - a.h) / (LEAN_NONE_H - LEAN_FULL_H)).clamp(0.0, 1.0);
+                probe += (w - probe).clamp(-LEAN_RATE * a.c.dt, LEAN_RATE * a.c.dt);
+                let dq = tilt_offset(&q0, a.c.height_cmd.as_ref().unwrap().stand - a.h, [0.0, probe]);
+                let level = NamiashiObsInput { gyro_rad_s: [0.0; 3], gravity_b: [0.0, 0.0, -1.0], joint_q_isaac: q0, joint_dq_isaac: [0.0; 12] };
+                let tilted = NamiashiObsInput {
+                    gravity_b: [probe.sin(), 0.0, -probe.cos()],
+                    joint_q_isaac: std::array::from_fn(|i| q0[i] + dq[i]),
+                    ..level
+                };
+                let (qa, qb) = (a.tick(&tilted, [0.0; 3]).unwrap(), b.tick(&level, [0.0; 3]).unwrap());
+                assert!((a.lean() - last).abs() <= LEAN_RATE * a.c.dt + 1e-12);
+                last = a.lean();
+                for i in 0..12 {
+                    assert!((qa[i] - qb[i] - dq[i]).abs() < 1e-3, "関節 {i}: {} vs {} + {}", qa[i], qb[i], dq[i]);
+                }
+                assert_eq!(a.hold(), qa);
+            }
+            assert!((a.lean().to_degrees() - want).abs() < 1e-6, "h {h}: {}", a.lean().to_degrees());
+        }
+        a.reset();
+        assert_eq!(a.lean(), 0.0);
     }
 
     #[test]

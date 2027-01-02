@@ -92,6 +92,8 @@ pub(crate) struct Args {
     pub kv: f64,
     pub friction: Option<f64>,
     pub delay_substeps: usize,
+    /// 関節の原点のずれ [rad]（Isaac 型順。測定角 = 本当の角 + これ）。
+    pub joint_bias: [f64; 12],
     /// 毎 tick の指令・実測を CSV に落とす（実機のステップ応答・現物合わせ用）。
     pub record: Option<String>,
     /// 状態の書き出し先（`namiashi-dashboard` が読む）。
@@ -113,9 +115,36 @@ pub(crate) struct Args {
     pub height: Option<f64>,
     /// プロポの高さのスティックをいっぱいに下げたときの高さ [m]。省略で高さは固定。
     pub height_min: Option<f64>,
+    /// 方策を左右入れ替えて回す（`--mirror`、`nrl` だけ）。歩き方の癖が方策のものか機体のものかを切り分ける試験用。
+    pub mirror: bool,
     /// 目標角の一次の均し（1 = なし）。毎 tick `出力 += smooth·(方策の目標 − 出力)`。
     /// 指令 0 で残る 1 tick ごとの震え（約 24 Hz）を抑えるため。前回の行動として方策に返すのは均す前の値。
     pub smooth: f64,
+    /// 立っているときに押されたら、押された向きへこの速さ [m/s] で歩いて逃げる（`nrl` だけ、src/yield_push.rs）。
+    pub yield_push: Option<f64>,
+    /// しゃがんだときの前かがみ [°]（`nrl` の高さ指令つきだけ、src/nrl.rs）。
+    pub lean: Option<f64>,
+    /// 動かしたまま切り替えられる方策（`nrl` だけ、src/modes.rs）。
+    pub also: Vec<String>,
+    /// パッドのボタンで手を振る（src/modes.rs）。
+    pub wave: bool,
+    /// sim だけ: 手を振り始める時刻と、次の方策へ替える時刻 [s]。
+    pub wave_at: Option<f64>,
+    pub switch_at: Vec<f64>,
+    /// モデルベースの歩行（MPC + WBC、src/walker.rs）へも切り替えられるようにする、その歩容。
+    pub mbc: Option<misa_runner::misa_core::GaitSelect>,
+    /// `--mbc` で WBC（と MPC）を使わない。
+    pub mbc_no_wbc: bool,
+    /// sim だけ: 方策とモデルベースを切り替える時刻 [s]。
+    pub mbc_at: Vec<f64>,
+    /// パッドで胴体を傾ける幅 [°]（`nrl` だけ。src/nrl.rs の set_tilt_target）。
+    pub tilt_max: Option<f64>,
+    /// 始めから傾けておく胴体のロール・ピッチ [°]。
+    pub tilt: [f64; 2],
+    /// `--sim` だけ: 手で押し込む [向き °（0 = 前へ、90 = 左へ）, 速さ m/s, 距離 m, 始まり s]。
+    pub push_hand: Option<[f64; 4]>,
+    /// `--sim` だけ: この時間 [s] で指令を 0 にする（歩いて止まる試験）。
+    pub cmd_secs: Option<f64>,
 }
 
 /// `--smooth`。最初の値は立位から始める（切り替わりの段差も均す）。
@@ -136,6 +165,16 @@ impl Smoother {
         }
         self.y
     }
+
+    /// いま出している目標角。
+    pub(crate) fn now(&self) -> [f64; 12] {
+        self.y
+    }
+
+    /// 方策のほかから出した目標角に合わせる（次の [`Self::step`] はここから均す）。
+    pub(crate) fn set(&mut self, q: [f64; 12]) {
+        self.y = q;
+    }
 }
 
 fn usage() -> String {
@@ -144,8 +183,14 @@ fn usage() -> String {
      \x20  [--viz] [--viz-endpoint tcp/127.0.0.1:7447] [--viz-rate 100] [--record out.csv] [--telemetry /dev/shm/F] [--heading-hold 2 0.5] [--heading-hold-turn]\n\
      \x20  [--sbus] [--gamepad] [--gamepad-device /dev/input/eventN|名前の一部] [--gamepad-map switch|xbox|vx=-ABS_Y,...]（確認は `namiashi-run gamepad`）\n\
      \x20  nrl の高さ指令つきだけ: [--height 0.245] [--height-min 0.16]（プロポの CH3・パッドの h 軸を下げるとここまで低くなる）\n\
+     \x20  nrl だけ: [--mirror]（方策を左右入れ替えて回す。癖が方策のものか機体のものかの切り分け用）\n\
+     \x20  nrl だけ: [--also MODEL]...（パッドの許可 + next で次の方策へ）[--wave]（許可 + wave で手を振る）\n\
+     \x20  nrl だけ: [--mbc walk|trot|crawl]（許可 + model で、方策 ↔ モデルベースの歩行）[--mbc-no-wbc]\n\
+     \x20  nrl だけ: [--tilt-max 15]（パッドの傾けるボタン + 左スティックで胴体のロール・ピッチ °）[--roll 0] [--pitch 0]（始めの傾き °、右・前が下がる向きが正）\n\
+     \x20  nrl だけ: [--yield-push 0.3]（立っているときに押されたら、その向きへ歩いて逃げる）\n\
+     \x20  nrl の高さ指令つきだけ: [--lean 8]（しゃがむと前へかがむ °。高さ 0.20 m から入り、0.16 m 以下で全部）\n\
      \x20  目標角を均す: [--smooth 0.2..1]（1 = なし）\n\
-     \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4]"
+     \x20  sim だけ: [--misa PATH] [--kp 25] [--kv 0.5] [--friction 0.8] [--delay 0..4] [--joint-bias RR_calf=3,...]（原点のずれ °。測定角 = 本当の角 + これ） [--push-hand 90,0.2,0.3,3]（手で押し込む: 向き °, m/s, m, 始まり s） [--cmd-secs S]（S 秒で指令を 0 に） [--wave-at S] [--switch-at S]... [--mbc-at S]...（S 秒で手を振る / 次の方策へ / モデルベースとの切り替え）"
         .into()
 }
 
@@ -176,6 +221,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         kv: 0.5,
         friction: None,
         delay_substeps: 0,
+        joint_bias: [0.0; 12],
         record: None,
         telemetry: None,
         require_prepared: false,
@@ -184,7 +230,21 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         heading_hold_turn: false,
         height: None,
         height_min: None,
+        mirror: false,
         smooth: 1.0,
+        yield_push: None,
+        lean: None,
+        also: Vec::new(),
+        wave: false,
+        wave_at: None,
+        switch_at: Vec::new(),
+        mbc: None,
+        mbc_no_wbc: false,
+        mbc_at: Vec::new(),
+        tilt_max: None,
+        tilt: [0.0; 2],
+        push_hand: None,
+        cmd_secs: None,
     };
     let mut it = args.iter();
     fn val<'a>(it: &mut std::slice::Iter<'a, String>, key: &str) -> Result<&'a str, String> {
@@ -238,6 +298,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
             "--kv" => out.kv = num(&mut it, "--kv")?,
             "--friction" => out.friction = Some(num(&mut it, "--friction")?),
             "--delay" => out.delay_substeps = num(&mut it, "--delay")? as usize,
+            "--joint-bias" => out.joint_bias = parse_joint_bias(val(&mut it, "--joint-bias")?)?,
             "--require-prepared" => out.require_prepared = true,
             "--telemetry" => out.telemetry = Some(val(&mut it, "--telemetry")?.to_string()),
             "--record" => out.record = Some(val(&mut it, "--record")?.to_string()),
@@ -256,7 +317,54 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                     return Err(format!("--smooth は 0.2〜1（{}）", out.smooth));
                 }
             }
+            "--lean" => {
+                let d = num(&mut it, "--lean")?;
+                if !(d > 0.0 && d <= crate::nrl::LEAN_MAX_DEG) {
+                    return Err(format!("--lean は 0 より大きく {}° まで（{d}）", crate::nrl::LEAN_MAX_DEG));
+                }
+                out.lean = Some(d);
+            }
+            "--mbc" => {
+                use misa_runner::misa_core::GaitSelect;
+                out.mbc = Some(match val(&mut it, "--mbc")? {
+                    "walk" => GaitSelect::Walk,
+                    "trot" => GaitSelect::Trot,
+                    "crawl" => GaitSelect::Crawl,
+                    o => return Err(format!("--mbc は walk / trot / crawl（{o}）")),
+                });
+            }
+            "--mbc-no-wbc" => out.mbc_no_wbc = true,
+            "--mbc-at" => out.mbc_at.push(num(&mut it, "--mbc-at")?),
+            "--also" => out.also.push(val(&mut it, "--also")?.to_string()),
+            "--wave" => out.wave = true,
+            "--wave-at" => out.wave_at = Some(num(&mut it, "--wave-at")?),
+            "--switch-at" => out.switch_at.push(num(&mut it, "--switch-at")?),
+            o @ ("--tilt-max" | "--roll" | "--pitch") => {
+                let (d, m) = (num(&mut it, o)?, crate::nrl::TILT_MAX_DEG);
+                if !(-m..=m).contains(&d) || (o == "--tilt-max" && d <= 0.0) {
+                    return Err(format!("{o} は {m}° まで（{d}）"));
+                }
+                match o {
+                    "--tilt-max" => out.tilt_max = Some(d),
+                    "--roll" => out.tilt[0] = d,
+                    _ => out.tilt[1] = d,
+                }
+            }
+            "--yield-push" => {
+                let v = num(&mut it, "--yield-push")?;
+                if !(0.1..=0.3).contains(&v) {
+                    return Err(format!("--yield-push は 0.1〜0.3 m/s（{v}）"));
+                }
+                out.yield_push = Some(v);
+            }
+            "--cmd-secs" => out.cmd_secs = Some(num(&mut it, "--cmd-secs")?),
+            "--push-hand" => {
+                let s = val(&mut it, "--push-hand")?;
+                let v: Vec<f64> = s.split(',').map_while(|x| x.parse().ok()).collect();
+                out.push_hand = Some(v.try_into().map_err(|_| format!("--push-hand は 向き°,速さ m/s,距離 m,始まり s（{s}）"))?);
+            }
             "--height-min" => out.height_min = Some(num(&mut it, "--height-min")?),
+            "--mirror" => out.mirror = true,
             "--height" => out.height = Some(num(&mut it, "--height")?),
             "-h" | "--help" => return Err(usage()),
             other => return Err(format!("知らないオプション: {other}\n{}", usage())),
@@ -268,6 +376,9 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
     if (out.gamepad || out.sbus) && (out.keyboard || out.cmd0 != [0.0; 3]) {
         return Err("--gamepad / --sbus は --keys・--vx / --vy / --wz と一緒に使えません".into());
     }
+    if !out.sim && out.joint_bias != [0.0; 12] {
+        return Err("--joint-bias は --sim だけです".into());
+    }
     if out.sbus && out.sim {
         return Err("--sbus は実機だけです（受信機は機体の CH348 基板の先にある）。--sim では --gamepad か --keys を使ってください".into());
     }
@@ -276,6 +387,33 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
     }
     if out.height_min.is_some() && (out.sim || !(out.sbus || out.gamepad)) {
         return Err("--height-min は実機の --sbus（CH3）か --gamepad（h 軸）で使います".into());
+    }
+    if out.lean.is_some() && out.contract != Contract::Nrl {
+        return Err("--lean は --contract nrl だけです".into());
+    }
+    if (out.tilt_max.is_some() || out.tilt != [0.0; 2]) && out.contract != Contract::Nrl {
+        return Err("--tilt-max / --roll / --pitch は --contract nrl だけです".into());
+    }
+    if (out.wave || out.mbc.is_some() || out.wave_at.is_some() || !out.also.is_empty()) && (out.contract != Contract::Nrl || out.mirror || out.hold) {
+        return Err("--also / --wave / --mbc は --contract nrl だけで、--mirror・--hold とは使えません".into());
+    }
+    if (out.wave_at.is_some() || !out.switch_at.is_empty() || !out.mbc_at.is_empty()) && !out.sim {
+        return Err("--wave-at・--switch-at・--mbc-at は --sim だけです".into());
+    }
+    if (out.mbc_no_wbc || !out.mbc_at.is_empty()) && out.mbc.is_none() {
+        return Err("--mbc-no-wbc・--mbc-at は --mbc と使います".into());
+    }
+    if out.tilt_max.is_some() && !out.gamepad {
+        return Err("--tilt-max は --gamepad で使います".into());
+    }
+    if out.yield_push.is_some() && out.contract != Contract::Nrl {
+        return Err("--yield-push は --contract nrl だけです".into());
+    }
+    if (out.push_hand.is_some() || out.cmd_secs.is_some()) && !out.sim {
+        return Err("--push-hand・--cmd-secs は --sim だけです".into());
+    }
+    if out.mirror && out.contract != Contract::Nrl {
+        return Err("--mirror は --contract nrl だけです".into());
     }
     if (out.height.is_some() || out.height_min.is_some()) && out.contract != Contract::Nrl {
         return Err("--height は --contract nrl（高さ指令つきの方策）だけです".into());
@@ -317,7 +455,7 @@ impl Recorder {
                 head.push_str(&format!(",{pre}{i}"));
             }
         }
-        head.push_str(",vbus,fault,cmd_h\n");
+        head.push_str(",vbus,fault,cmd_h,cmd_roll,cmd_pitch,mode\n");
         w.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
         Ok(Self { w, n: 0 })
     }
@@ -331,6 +469,8 @@ impl Recorder {
         rpy: [f64; 3],
         obs: &Observation,
         height: Option<f64>,
+        tilt: [f64; 2],
+        mode: i32,
     ) {
         let mut line = format!("{t:.3},{:.4},{:.4},{:.4}", cmd[0], cmd[1], cmd[2]);
         for v in q_des.iter().chain(inp.joint_q_isaac.iter()).chain(inp.joint_dq_isaac.iter()) {
@@ -354,7 +494,7 @@ impl Recorder {
         if let Some(h) = height {
             line.push_str(&format!("{h:.4}"));
         }
-        line.push('\n');
+        line.push_str(&format!(",{:.4},{:.4},{mode}\n", tilt[0], tilt[1]));
         if self.w.write_all(line.as_bytes()).is_ok() {
             self.n += 1;
         }
@@ -521,6 +661,20 @@ pub(crate) fn obs_input(obs: &Observation) -> Result<(NamiashiObsInput, f64), St
 }
 
 /// q_des（Isaac 型順）を脚 12 軸の位置指令に書く。他の軸は触らない。
+/// `RR_calf=3,RL_thigh=-2`（°）を Isaac 型順の rad にする。
+fn parse_joint_bias(s: &str) -> Result<[f64; 12], String> {
+    let mut b = [0.0; 12];
+    for w in s.split(',') {
+        let bad = || format!("--joint-bias: {w}（例: RR_calf=3）");
+        let (name, deg) = w.split_once('=').ok_or_else(bad)?;
+        let (leg, part) = name.split_once('_').ok_or_else(bad)?;
+        let l = ["FL", "FR", "RL", "RR"].iter().position(|x| *x == leg).ok_or_else(bad)?;
+        let p = ["hip", "thigh", "calf"].iter().position(|x| *x == part).ok_or_else(bad)?;
+        b[p * 4 + l] = deg.parse::<f64>().map_err(|_| bad())?.to_radians();
+    }
+    Ok(b)
+}
+
 pub(crate) fn write_leg_targets(cmd: &mut Command, q_isaac: &[f64; 12], kp: f64, kd: f64, max_speed: f64) {
     for i in 0..12 {
         if let Some(a) = cmd.get_mut(AxisId::new(i as u16)) {
@@ -592,6 +746,21 @@ impl Controller {
         }
     }
 
+    /// 今の胴体の傾きの指令（ロール、ピッチ）[rad]。`--lean` の分も入る。
+    pub(crate) fn tilt(&self) -> [f64; 2] {
+        match self {
+            Controller::Ref(_) => [0.0; 2],
+            Controller::Nrl(c) => c.tilt(),
+        }
+    }
+
+    /// 傾きのスティック（−1..1）→ 目標。`None` なら今のまま。
+    pub(crate) fn steer_tilt(&mut self, stick: Option<[f64; 2]>, max_deg: Option<f64>) {
+        if let (Controller::Nrl(c), Some(s), Some(m)) = (self, stick, max_deg) {
+            c.set_tilt_target(s.map(|x| x * m.to_radians()));
+        }
+    }
+
     /// 状態表示の追記（nrl: ランプ後の指令と歩容の位相）。
     pub(crate) fn status(&self) -> String {
         match self {
@@ -599,8 +768,25 @@ impl Controller {
             Controller::Nrl(c) => {
                 let r = c.ramped_cmd();
                 let h = c.height().map_or(String::new(), |h| format!("h={h:.3} "));
-                format!("ramp=({:+.2},{:+.2},{:+.2}) {h}φ={:.2} ", r[0], r[1], r[2], c.phase())
+                let t = c.tilt().map(f64::to_degrees);
+                let l = if t != [0.0; 2] { format!("tilt=({:+.0},{:+.0})° ", t[0], t[1]) } else { String::new() };
+                format!("ramp=({:+.2},{:+.2},{:+.2}) {h}{l}φ={:.2} ", r[0], r[1], r[2], c.phase())
             }
+        }
+    }
+
+    /// ランプ後の前後・横の指令。
+    fn ramped_lin(&self) -> [f64; 2] {
+        match self {
+            Controller::Ref(_) => [0.0; 2],
+            Controller::Nrl(c) => [c.ramped_cmd()[0], c.ramped_cmd()[1]],
+        }
+    }
+
+    /// 押されて逃げている間だけ、前後・横の指令を速く変える。
+    pub(crate) fn set_lin_ramp(&mut self, ramp: Option<f64>) {
+        if let Controller::Nrl(c) = self {
+            c.lin_ramp = ramp;
         }
     }
 
@@ -610,6 +796,23 @@ impl Controller {
             Controller::Nrl(c) => c.tick(inp, cmd),
         }
     }
+}
+
+/// `--yield-push`: 指令と高さが止まっているかを見て、逃げる指令があれば返す。
+pub(crate) fn yield_cmd(
+    y: &mut crate::yield_push::Yielder,
+    ctl: &mut Controller,
+    inp: &NamiashiObsInput,
+    driving: bool,
+    last_h: &mut (Option<f64>, [f64; 2]),
+) -> Option<[f64; 3]> {
+    // 高さか傾きが変わっている間は、胴が足先に対して動くので見ない
+    let h = (ctl.height(), ctl.tilt());
+    let settled = h == *last_h && ctl.ramped_lin() == [0.0; 2];
+    *last_h = h;
+    let c = y.step(&inp.joint_q_isaac, inp.gravity_b, driving, settled, CONTROL_DT);
+    ctl.set_lin_ramp(y.fast().then_some(crate::yield_push::RAMP_M_S2));
+    c.map(|v| [v[0], v[1], 0.0])
 }
 
 /// 高さのスティックで目標の高さが動く速さ [m/s]。
@@ -647,10 +850,43 @@ impl Contract {
     }
 }
 
+/// `--also` の方策を読んで、切り替えの用意をする。
+pub(crate) fn load_modes(a: &Args, ctl: &Controller) -> Result<crate::modes::Modes, String> {
+    let others = a.also.iter().map(|m| crate::nrl::NrlController::load(m)).collect::<Result<Vec<_>, _>>()?;
+    for (i, o) in others.iter().enumerate() {
+        eprintln!("policy: 切り替え先 {} = {}\r", i + 1, o.c.run);
+    }
+    let walker = match a.mbc {
+        Some(gait) => {
+            let cfg = crate::walker::WalkerCfg {
+                robot: a.robot.clone(),
+                misa: a.misa.clone().unwrap_or_else(|| "sim/tests/fixtures/namiashi/namiashi_lw1.misa".into()),
+                gait,
+                wbc: !a.mbc_no_wbc,
+                // 実機のゲインは prepare の書いた値で、ここからは見えない。高い方（--fast の約 32）に合わせておく
+                kp: a.kp.max(32.0),
+                max: [0.3, 0.08, 0.6],
+            };
+            Some(crate::walker::Walker::new(cfg, &ctl.default_pose_isaac())?)
+        }
+        None => None,
+    };
+    Ok(crate::modes::Modes::new(ctl, others, a.wave || a.wave_at.is_some())?.with_walker(walker))
+}
+
 pub(crate) fn load_controller(a: &Args) -> Result<Controller, String> {
     use misa_policy_runner::namiashi::RefGaitCfg;
     if a.contract == Contract::Nrl {
         let mut ctl = crate::nrl::NrlController::load(&a.model)?;
+        ctl.mirror = a.mirror;
+        if let Some(d) = a.lean {
+            if ctl.height().is_none() {
+                return Err("--lean には高さ指令つきの方策が要ります".into());
+            }
+            ctl.lean_max = d.to_radians();
+            eprintln!("policy: しゃがむと {d:.0}° 前へかがみます\r");
+        }
+        ctl.set_tilt_target(a.tilt.map(f64::to_radians));
         let h = match a.height {
             Some(h) => Some(ctl.set_height_target(h)?),
             None => ctl.height(),
@@ -668,6 +904,9 @@ pub(crate) fn load_controller(a: &Args) -> Result<Controller, String> {
             c.cmd_range.vx[0], c.cmd_range.vx[1], c.cmd_range.vy[1], c.cmd_range.wz[1].min(a.wz_max),
             h.map_or(String::new(), |h| format!("、胴体の高さの目標 {h:.3} m"))
         );
+        if a.mirror {
+            eprintln!("policy: 方策を左右入れ替えて回します（--mirror、切り分けの試験用）");
+        }
         return Ok(Controller::Nrl(ctl));
     }
     let policy = OnnxPolicy::load(&a.model, misa_policy_runner::namiashi::N_OBS)?;
@@ -761,6 +1000,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     // 実機に触れる前に開く（見つからなければここで止まる）。
     let pad = open_gamepad(&a)?;
     let mut ctl = load_controller(&a)?;
+    let mut modes = load_modes(&a, &ctl)?;
     let cfg = AppConfig::load(&a.robot)?;
     log::info!("ロボット {} のプロファイル {} を読みました", cfg.name, a.robot);
 
@@ -974,6 +1214,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     };
     let mut low_v = a.low_voltage.map(crate::soft_stop::LowVoltage::new);
     let mut still: u32 = 0;
+    let mut yielder = a.yield_push.filter(|_| !a.hold).map(crate::yield_push::Yielder::new);
+    let mut yield_h = (ctl.height(), ctl.tilt());
+    if let Some(v) = a.yield_push {
+        eprintln!("policy: 立っているときに押されたら {v:.2} m/s で逃げます\r");
+    }
     let mut vy_now = 0.0;
     // 端末でなければ（サービスのログ）10 秒に 1 行にする。
     let (status_every, status_end) = if std::io::stderr().is_terminal() { (0.5, "   ") } else { (10.0, "\n") };
@@ -1009,16 +1254,30 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         if let (Some(hs), Some(x), Controller::Nrl(c)) = (height.as_mut(), stick, &mut ctl) {
             c.set_height_target(hs.step(x, CONTROL_DT))?;
         }
+        if ending {
+            ctl.steer_tilt(Some([0.0; 2]), Some(0.0));
+        } else {
+            ctl.steer_tilt(op.as_ref().and_then(Operator::tilt), a.tilt_max);
+        }
         let mut cmd_user = if ending { [0.0; 3] } else { cmd_user };
         if let Some(rate) = a.vy_rate {
             vy_now = slew(vy_now, cmd_user[1], rate, CONTROL_DT);
             cmd_user[1] = vy_now;
         }
         still = if cmd_user == [0.0; 3] { still.saturating_add(1) } else { 0 };
-        let cmd_now = match servo.as_mut() {
+        if modes.wants_stop() {
+            cmd_user = [0.0; 3];
+        }
+        let mut cmd_now = match servo.as_mut() {
             Some(sv) => sv.apply(obs.imu.map(|i| i.rpy_rad[2]).unwrap_or(0.0), cmd_user, CONTROL_DT),
             None => cmd_user,
         };
+        if let (Some(y), Ok((inp, _))) = (yielder.as_mut(), obs_input(&obs)) {
+            if let Some(c) = yield_cmd(y, &mut ctl, &inp, ending || cmd_user != [0.0; 3] || modes.model_based(), &mut yield_h) {
+                cmd_now = c;
+                still = 0;
+            }
+        }
         let (source, link) = op.as_ref().map_or(("", None), Operator::source);
         plant.tele.drive(crate::telemetry::Drive { cmd: cmd_now, height: ctl.height(), source, link });
         let mut invalid = obs.any_unread();
@@ -1036,7 +1295,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 if invalid {
                     faults += 1;
                 } else if !a.hold {
-                    match ctl.tick(&inp, cmd_now) {
+                    let req = if ending { crate::modes::Request { walker: modes.walking(), ..Default::default() } } else { op.as_ref().map_or(Default::default(), Operator::request) };
+                    if let Some(q) = modes.step(&mut ctl, &mut smooth, &inp, &obs, crate::modes::Step { req, cmd: cmd_now, tilt, dt: CONTROL_DT }) {
+                        (held, faults, still) = (q, 0, 0);
+                    } else {
+                      match ctl.tick(&inp, cmd_now) {
                         Ok(q) => {
                             held = smooth.step(q);
                             faults = 0;
@@ -1046,12 +1309,13 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                             eprintln!("policy: 推論失敗（保持）: {e}\r");
                             held = smooth.step(ctl.hold());
                         }
+                      }
                     }
                 }
                 if let Some(r) = rec.as_mut() {
                     let rpy = obs.imu.map(|i| i.rpy_rad).unwrap_or([0.0; 3]);
                     let q_des = if a.hold { default_isaac } else { held };
-                    r.row(run_start.elapsed().as_secs_f64(), cmd_now, &q_des, &inp, rpy, &obs, ctl.height());
+                    r.row(run_start.elapsed().as_secs_f64(), cmd_now, &q_des, &inp, rpy, &obs, ctl.height(), ctl.tilt(), modes.code());
                 }
             }
             Err(e) => {
